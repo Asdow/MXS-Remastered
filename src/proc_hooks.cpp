@@ -70,6 +70,7 @@
 #include "replay.h"
 #include "terrain.h"
 #include "texfilter.h"
+#include "tilled.h"
 
 namespace mxcam {
 namespace {
@@ -1861,6 +1862,7 @@ void NoteTerrainUniform(GLint location, GLsizei count, const GLfloat* value, int
             terrain::ResetMap();
             postfx::MarksNewTrack();  // the ground of the marks is another track's as well
             laptimer::NewTrack();     // (and the laps timed: the old track's)
+            tilled::NewTrack();       // (and the tilled rows learnt on it)
             laptimer::SetTerrain(g_heightmapUpload[0][0]);  // (its spacing: which tracks it can be)
             g_variants.clear();
             g_loggedBigCasters = 0;  // (another track: log what's left out of it too)
@@ -1872,8 +1874,10 @@ void NoteTerrainUniform(GLint location, GLsizei count, const GLfloat* value, int
             terrain::SetGridUnit(g_heightmapUpload[0][0]);
             if (g_heightmapUpload[0][0] > 0 && g_heightmapUpload[1][0] > 0)
                 terrain::SetMapSize(g_heightmapUpload[0][0] / g_heightmapUpload[1][0]);
-            if (g_heightmapUpload[0][0] > 0 && g_heightmapUpload[1][0] > 0)
+            if (g_heightmapUpload[0][0] > 0 && g_heightmapUpload[1][0] > 0) {
                 gamertags::SetWorldSize(g_heightmapUpload[0][0] / g_heightmapUpload[1][0]);
+                tilled::SetWorldSize(g_heightmapUpload[0][0] / g_heightmapUpload[1][0]);
+            }
         }
         return;
     }
@@ -1993,6 +1997,47 @@ void FillTerrain()
              terrain::LearntEdgeMasks());
 }
 
+// Tilled dirt: which track is loaded (tilled.h) - its heightmap's width and lowest and highest point,
+// read once a track from the game's own heightmap texture (the terrain program's u_heights, still
+// bound as its pass ends), only when tilled dirt asks. (Some milliseconds, once, as a track first shows.)
+void ReadHeightsForTilled()
+{
+    if (!tilled::WantsHeights() || !real_glGetUniformLocation || !real_glActiveTexture)
+        return;
+    using PFN_GetUniformiv = void(APIENTRY*)(GLuint, GLint, GLint*);
+    using PFN_GetTexLevelParameteriv = void(APIENTRY*)(GLenum, GLint, GLenum, GLint*);
+    using PFN_GetTexImage = void(APIENTRY*)(GLenum, GLint, GLenum, GLenum, void*);
+    static const auto getUniformiv = reinterpret_cast<PFN_GetUniformiv>(GetRealGLFunction("glGetUniformiv"));
+    static const auto getLevel = reinterpret_cast<PFN_GetTexLevelParameteriv>(GetRealGLFunction("glGetTexLevelParameteriv"));
+    static const auto getImage = reinterpret_cast<PFN_GetTexImage>(GetRealGLFunction("glGetTexImage"));
+    const GLint location = real_glGetUniformLocation(g_program, "u_heights");
+    GLint unit = -1;
+    if (getUniformiv && location >= 0)
+        getUniformiv(g_program, location, &unit);
+    if (!getLevel || !getImage || unit < 0 || unit >= 16 || !g_boundTextures[unit]) {
+        tilled::SetHeights(0, 0, 0);
+        Log("tilled dirt: the game's heightmap couldn't be read (unit %d)", static_cast<int>(unit));
+        return;
+    }
+    real_glActiveTexture(kTexture0Unit + unit);
+    GLint width = 0, height = 0;
+    getLevel(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+    getLevel(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+    if (width <= 0 || height <= 0 || static_cast<long long>(width) * height > 4097ll * 4097ll) {
+        real_glActiveTexture(kTexture0Unit + g_activeUnit);
+        tilled::SetHeights(0, 0, 0);
+        Log("tilled dirt: the game's heightmap is %d x %d: not read", static_cast<int>(width), static_cast<int>(height));
+        return;
+    }
+    std::vector<float> heights(static_cast<size_t>(width) * height);
+    getImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, heights.data());
+    real_glActiveTexture(kTexture0Unit + g_activeUnit);
+    const auto range = std::minmax_element(heights.begin(), heights.end());
+    tilled::SetHeights(width, *range.first, *range.second);
+    Log("tilled dirt: the game's heightmap: %d x %d, %.4f..%.4f", static_cast<int>(width), static_cast<int>(height),
+        static_cast<double>(*range.first), static_cast<double>(*range.second));
+}
+
 // The game is done with the terrain program: the map learns from its patches, and in a 3rd
 // person replay or a d-pad look the cells it culled are drawn.
 void FinishTerrainPass()
@@ -2006,10 +2051,12 @@ void FinishTerrainPass()
         // width match the one before is otherwise missed).
         postfx::MarksNewTrack();
         laptimer::NewTrack();  // (the lap timer's track and laps too)
+        tilled::NewTrack();    // (and the tilled rows)
         laptimer::SetTerrain(g_heightmapUpload[0][0]);
         g_variants.clear();
         g_mapProgram = g_program;
     }
+    ReadHeightsForTilled();
     terrain::BeginPass();
     for (const GamePatch& game : g_terrain.patches) {
         terrain::Patch patch = game.patch;
@@ -2213,7 +2260,9 @@ constexpr char kArmFragmentApply[] =
 // old most (u_mx_body over 1: the slider over 60%, see kRiderDirtOldMost) it grows slower and its patches
 // spread wider, so more of it cakes but gaps stay (the curve carried straight on caked the hips solid). Which
 // way the surface faces at rest: from the triangle's own slope in mx_pos, turned outwards as the view's
-// own slope says.
+// own slope says. The helmet (2): its patches 3.5 times smaller, its cake a third, its film lighter - a
+// helmet is about 30 cm, inside one of the body's patches: it came out all clean or all caked (the user:
+// "my helmet got completely covered in dirt"); now spots and smears with clean helmet between.
 constexpr char kBodyFragmentApply[] =
     "\tif (u_mx_body > 0.0) {\n"
     "\t\thighp vec3 mx_q = mx_pos * (1.0 / u_mx_metre);\n"
@@ -2236,6 +2285,8 @@ constexpr char kBodyFragmentApply[] =
     "\t\t\tmx_spread = 1.05 + 1.5 * mx_over;\n"
     "\t\t\tmx_filmk = 0.6;\n"
     "\t\t\tmx_amt = pow(min(u_mx_body, 1.0), 0.75) + 0.5 * mx_over;\n"
+    "\t\t\tif (u_mx_bodyp.w > 1.5)\n"
+    "\t\t\t\tmx_filmk = 0.35;\n"
     "\t\t} else {\n"
     "\t\thighp vec3 mx_b = (u_mx_tobike * vec4(mx_pos, 1.0)).xyz;\n"
     "\t\tvec3 mx_bn = normalize(u_mx_bikeview * normalize(interp_normal));\n"
@@ -2253,12 +2304,13 @@ constexpr char kBodyFragmentApply[] =
     "\t\tmx_reach = clamp(mx_reach * (1.0 + 0.45 * mx_under + 0.15 * mx_ahead - 0.3 * mx_up), 0.0, 1.0);\n"
     "\t\tmx_sq = mx_q * vec3(1.0, 1.0, 0.65);\n"
     "\t\t}\n"
-    "\t\tfloat mx_patch = mx_noise(mx_q * 4.0 + 5.0) * 0.6 + mx_noise(mx_q * 9.0 + 17.0) * 0.4;\n"
+    "\t\thighp vec3 mx_pq = u_mx_bodyp.w > 1.5 ? mx_q * 3.5 : mx_q;\n"
+    "\t\tfloat mx_patch = mx_noise(mx_pq * 4.0 + 5.0) * 0.6 + mx_noise(mx_pq * 9.0 + 17.0) * 0.4;\n"
     "\t\tfloat mx_clump = mx_noise(mx_q * 22.0 + 3.0) * 0.55 + mx_noise(mx_q * 51.0 + 9.0) * 0.3 + mx_noise(mx_q * 120.0 + 21.0) * 0.15;\n"
     "\t\tfloat mx_streak = mx_noise(mx_q * vec3(14.0, 1.6, 14.0) + 61.0);\n"
     "\t\tfloat mx_t = mx_amt * mx_gain * (0.25 + mx_reach) + mx_cube * mx_amt * mx_amt * mx_amt - 0.48 + (mx_patch - 0.5) * mx_spread +\n"
     "\t\t             (mx_clump - 0.5) * 0.35;\n"
-    "\t\tfloat mx_thick = smoothstep(0.42, 0.6, mx_t);\n"
+    "\t\tfloat mx_thick = smoothstep(0.42, 0.6, mx_t) * (u_mx_bodyp.w > 1.5 ? 0.35 : 1.0);\n"
     "\t\tfloat mx_smear = smoothstep(0.16, 0.42, mx_t) * (1.0 - mx_thick);\n"
     "\t\tfloat mx_film = clamp(mx_amt * mx_filmk * (mx_base + 0.7 * mx_reach + 0.25 * mx_up) * (0.6 + 0.8 * mx_streak), 0.0, 1.0);\n"
     // (flecks: round drops of mud in three sizes, a little drawn out along the bike - flung back off the
@@ -2933,6 +2985,7 @@ void StartTrace(double seconds)
     swprintf_s(path, L"%sMXS_REMASTERED_trace.csv", LogDirectory());
     postfx::RequestMarksDump();  // (and a picture of the tire marks map around you)
     gamertags::Report();         // (and who the gamer tags took each rider for)
+    tilled::Report();            // (and the tilled dirt's rows learnt)
     g_trace = _wfsopen(path, L"w", _SH_DENYWR);
     if (!g_trace) {
         Log("trace: could not create %ls", path);
@@ -2955,7 +3008,7 @@ void StartTrace(double seconds)
                      "sh_real_body_along,marks_repressed,marks_repress_waiting,marks_others_cached,marks_ms,marks_window_still,"
                      "gpu_shadow_flush_ms,gpu_effects_ms,cpu_shadow_flush_ms,cpu_effects_ms,cpu_cast_now_ms,cpu_wheel_watch_ms,"
                      "sh_boxed_out/in,cpu_draw_hooks_ms,draws_hooked,sh_flush_kindices_c0/c1/c2/c3,draw_parts_ms_snapshots/checks/bones/wheels/shadow/dirt/wet,"
-                     "see_redrawn,see_calls,see_flushes,cpu_see_redraw_ms,cpu_see_ready_ms,see_far_left_out,whip,game_step_ms,bike_rest,camera_rest,lean_along,lean_pitch_deg,lean_shift\n");
+                     "see_redrawn,see_calls,see_flushes,cpu_see_redraw_ms,cpu_see_ready_ms,see_far_left_out,whip,game_step_ms,bike_rest,camera_rest,lean_along,lean_pitch_deg,lean_shift,keep_tilt_deg,keep_turn_deg,keep_below_deg,keep_edge_deg\n");
     // Times are relative to the key press: the history before it is negative.
     const double now = camera::ContentTime();
     g_traceFrames = 0;
@@ -3003,7 +3056,7 @@ void TraceFrame(bool captured)
             "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
             "%.3f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,"
             "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
-            "%.1f,%d,%d,%d,%d,%s,%s,%.3f,%.2f,%.2f,%.2f,%.4f,%.2f,%.4f\n",
+            "%.1f,%d,%d,%d,%d,%s,%s,%.3f,%.2f,%.2f,%.2f,%.4f,%.2f,%.4f,%.2f,%.2f,%.2f,%.2f\n",
             t.rawIntervalMs, t.dtMs, g_camera.previews, g_camera.otherRotations,
             t.cut ? 1 : 0, t.reset ? 1 : 0, t.bikeTracked ? 1 : 0, t.bikeFresh ? 1 : 0, t.customWeight,
             t.rawYaw, t.rawPitch, t.rawRoll, t.bikeYaw, t.bikePitch, t.bikeRoll, t.outYaw, t.outPitch, t.outRoll,
@@ -3012,7 +3065,8 @@ void TraceFrame(bool captured)
             pose.worldPosition[0], pose.worldPosition[1], pose.worldPosition[2],
             g_ground.awayDeg, g_ground.passes, g_ground.game, g_ground.filled, g_ground.open,
             g_ground.note[0] ? g_ground.note : "-", postfx::WheelTraceText(), t.whip, camera::LastStep() * 1000.0,
-            t.bikeRestDeg, t.cameraRestDeg, t.leanAlong, t.leanPitchDeg, t.leanShift);
+            t.bikeRestDeg, t.cameraRestDeg, t.leanAlong, t.leanPitchDeg, t.leanShift, t.keepTiltDeg, t.keepTurnDeg,
+            t.keepBelowDeg, t.keepEdgeDeg);
     }
 
     if (!g_trace)

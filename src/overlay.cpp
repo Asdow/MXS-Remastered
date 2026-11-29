@@ -42,7 +42,12 @@
 #include "hooks.h"
 #include "log.h"
 #include "gamelog.h"
+#include "gamertags.h"
 #include "laptimer.h"
+#include "standings.h"
+#include "standings_logo_png.h"
+#include "standings_logo_totm_png.h"
+#include "oswald_ttf.h"
 #include "logo_png.h"
 #include "mathlib.h"
 #include "overlay.h"
@@ -300,7 +305,7 @@ constexpr int kGlyphTop = kDiscY + kDiscSize + 64;
 
 // kFontTab: the tabs down the left. kFontButton: the buttons. kFontSection: a section's heading.
 // kFontLabel: a setting's name. kFontValue: its value (and the search box). kFontBody: the help.
-enum FontId { kFontTitle, kFontBody, kFontValue, kFontSmall, kFontTab, kFontButton, kFontSection, kFontLabel, kFontTimer, kFontCount };
+enum FontId { kFontTitle, kFontBody, kFontValue, kFontSmall, kFontTab, kFontButton, kFontSection, kFontLabel, kFontTimer, kFontBoard, kFontCount };
 
 // The logo in the atlas, at the size it's drawn (kLogoHeight at the atlas's scale).
 struct AtlasImage {
@@ -331,9 +336,8 @@ void ReleaseCom(T*& p)
 }
 
 #ifdef _WIN32
-bool DecodeLogo()
+bool DecodePng(const unsigned char* png, size_t size, DecodedImage& img)
 {
-    DecodedImage& img = g_logoImage;
     if (img.tried)
         return !img.rgba.empty();
     img.tried = true;
@@ -347,7 +351,7 @@ bool DecodeLogo()
     if (SUCCEEDED(hr))
         hr = factory->CreateStream(&stream);
     if (SUCCEEDED(hr))
-        hr = stream->InitializeFromMemory(const_cast<BYTE*>(kLogoPng), static_cast<DWORD>(sizeof kLogoPng));
+        hr = stream->InitializeFromMemory(const_cast<BYTE*>(png), static_cast<DWORD>(size));
     if (SUCCEEDED(hr))
         hr = factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
     if (SUCCEEDED(hr))
@@ -380,14 +384,13 @@ bool DecodeLogo()
     return !img.rgba.empty();
 }
 #else
-bool DecodeLogo()
+bool DecodePng(const unsigned char* png, size_t size, DecodedImage& img)
 {
-    DecodedImage& img = g_logoImage;
     if (img.tried)
         return !img.rgba.empty();
     img.tried = true;
     int w = 0, h = 0, channels = 0;
-    unsigned char* pixels = stbi_load_from_memory(kLogoPng, static_cast<int>(sizeof kLogoPng), &w, &h, &channels, 4);
+    unsigned char* pixels = stbi_load_from_memory(png, static_cast<int>(size), &w, &h, &channels, 4);
     if (pixels && w > 0 && h > 0 && w <= 4096 && h <= 4096) {
         img.rgba.assign(pixels, pixels + static_cast<size_t>(w) * h * 4);
         img.w = w;
@@ -402,9 +405,19 @@ bool DecodeLogo()
 
 // The logo shrunk to w x h (area-averaged, through premultiplied alpha so its edges stay clean),
 // written into the atlas's RGBA at (x, y).
-void PlaceLogo(std::vector<uint8_t>& atlas, int x, int y, int w, int h)
+bool DecodeLogo() { return DecodePng(kLogoPng, sizeof kLogoPng, g_logoImage); }
+
+// The standings' logo (standings_logo_png.h), packed under the menu's.
+DecodedImage g_standingsLogoImage;
+AtlasImage   g_standingsLogo;
+constexpr float kStandingsLogoHeight = 48.0f;
+// The Top of the Moto Media skin's (standings_logo_totm_png.h), under it: drawn bigger, centred over the board.
+DecodedImage g_standingsLogoTotmImage;
+AtlasImage   g_standingsLogoTotm;
+constexpr float kStandingsLogoTotmHeight = 84.0f;
+
+void PlaceImage(const DecodedImage& img, std::vector<uint8_t>& atlas, int x, int y, int w, int h)
 {
-    const DecodedImage& img = g_logoImage;
     const double sx = static_cast<double>(img.w) / w, sy = static_cast<double>(img.h) / h;
     for (int ty = 0; ty < h; ++ty) {
         const double y0 = ty * sy, y1 = (ty + 1) * sy;
@@ -489,7 +502,14 @@ bool BuildAtlas(GLuint texture, float scale)
         { 17, FW_BOLD,     L"Arial" },     // kFontSection
         { 18, FW_NORMAL,   L"Arial" },     // kFontLabel
         { 30, FW_BOLD,     L"Consolas" },  // kFontTimer (the lap timer: every digit as wide, scaled to its panel)
+        { 26, FW_BOLD,     L"Oswald" },    // kFontBoard (the standings: a broadcast's tall condensed face, embedded)
     };
+    // (Oswald comes with the mod - oswald_ttf.h - for this process only.)
+    static const bool oswaldAdded = [] {
+        DWORD faces = 0;
+        return AddFontMemResourceEx(const_cast<unsigned char*>(kOswaldTtf), static_cast<DWORD>(sizeof kOswaldTtf), nullptr, &faces) != nullptr;
+    }();
+    (void)oswaldAdded;
     const int pad = 2;
     int penX = 0, penY = kGlyphTop, rowHeight = 0;
     bool fits = true;
@@ -609,13 +629,15 @@ bool BuildAtlas(GLuint texture, float scale)
         { 17, 700, "Arial" },     // kFontSection
         { 18, 400, "Arial" },     // kFontLabel
         { 30, 700, "monospace" }, // kFontTimer
+        { 26, 700, "Oswald" },    // kFontBoard (embedded: oswald_ttf.h)
     };
+    static const std::vector<unsigned char> oswald(kOswaldTtf, kOswaldTtf + sizeof kOswaldTtf);
     const int pad = 2;
     int penX = 0, penY = kGlyphTop, rowHeight = 0;
     bool fits = true;
 
     for (int f = 0; f < kFontCount && fits; ++f) {
-        const std::vector<unsigned char>& file = platform::FontFile(specs[f].face, specs[f].weight);
+        const std::vector<unsigned char>& file = f == kFontBoard ? oswald : platform::FontFile(specs[f].face, specs[f].weight);
         stbtt_fontinfo info;
         if (file.empty() || !stbtt_InitFont(&info, file.data(), stbtt_GetFontOffsetForIndex(file.data(), 0))) {
             Log("overlay: no usable font for %s (install fontconfig and a TrueType sans-serif font)", specs[f].face);
@@ -716,7 +738,7 @@ bool BuildAtlas(GLuint texture, float scale)
         const int h = static_cast<int>(std::lround(kLogoHeight * scale));
         const int w = static_cast<int>(std::lround(static_cast<double>(h) * g_logoImage.w / g_logoImage.h));
         if (h > 4 && w + 2 <= kAtlasSize && logoTop + h + 2 <= kAtlasSize) {
-            PlaceLogo(rgba, 1, logoTop, w, h);
+            PlaceImage(g_logoImage, rgba, 1, logoTop, w, h);
             g_logo.valid = true;
             g_logo.w = static_cast<float>(w);
             g_logo.h = static_cast<float>(h);
@@ -750,6 +772,50 @@ bool BuildAtlas(GLuint texture, float scale)
                 g_logoShine.v0 = static_cast<float>(shineTop) / kAtlasSize;
                 g_logoShine.u1 = static_cast<float>(1 + w) / kAtlasSize;
                 g_logoShine.v1 = static_cast<float>(shineTop + h) / kAtlasSize;
+            }
+        }
+    }
+
+    // The standings' logo, under those.
+    g_standingsLogo = AtlasImage{};
+    {
+        int top = logoTop;
+        if (g_logo.valid)
+            top = static_cast<int>(std::lround((g_logoShine.valid ? g_logoShine.v1 : g_logo.v1) * kAtlasSize)) + 2;
+        if (DecodePng(kStandingsLogoPng, sizeof kStandingsLogoPng, g_standingsLogoImage)) {
+            const int h = static_cast<int>(std::lround(kStandingsLogoHeight * scale));
+            const int w = static_cast<int>(std::lround(static_cast<double>(h) * g_standingsLogoImage.w / g_standingsLogoImage.h));
+            if (h > 4 && w + 2 <= kAtlasSize && top + h + 2 <= kAtlasSize) {
+                PlaceImage(g_standingsLogoImage, rgba, 1, top, w, h);
+                g_standingsLogo.valid = true;
+                g_standingsLogo.w = static_cast<float>(w);
+                g_standingsLogo.h = static_cast<float>(h);
+                g_standingsLogo.u0 = 1.0f / kAtlasSize;
+                g_standingsLogo.v0 = static_cast<float>(top) / kAtlasSize;
+                g_standingsLogo.u1 = static_cast<float>(1 + w) / kAtlasSize;
+                g_standingsLogo.v1 = static_cast<float>(top + h) / kAtlasSize;
+            }
+        }
+    }
+    g_standingsLogoTotm = AtlasImage{};
+    {
+        int top = logoTop;
+        if (g_standingsLogo.valid)
+            top = static_cast<int>(std::lround(g_standingsLogo.v1 * kAtlasSize)) + 2;
+        else if (g_logo.valid)
+            top = static_cast<int>(std::lround((g_logoShine.valid ? g_logoShine.v1 : g_logo.v1) * kAtlasSize)) + 2;
+        if (DecodePng(kStandingsLogoTotmPng, sizeof kStandingsLogoTotmPng, g_standingsLogoTotmImage)) {
+            const int h = static_cast<int>(std::lround(kStandingsLogoTotmHeight * scale));
+            const int w = static_cast<int>(std::lround(static_cast<double>(h) * g_standingsLogoTotmImage.w / g_standingsLogoTotmImage.h));
+            if (h > 4 && w + 2 <= kAtlasSize && top + h + 2 <= kAtlasSize) {
+                PlaceImage(g_standingsLogoTotmImage, rgba, 1, top, w, h);
+                g_standingsLogoTotm.valid = true;
+                g_standingsLogoTotm.w = static_cast<float>(w);
+                g_standingsLogoTotm.h = static_cast<float>(h);
+                g_standingsLogoTotm.u0 = 1.0f / kAtlasSize;
+                g_standingsLogoTotm.v0 = static_cast<float>(top) / kAtlasSize;
+                g_standingsLogoTotm.u1 = static_cast<float>(1 + w) / kAtlasSize;
+                g_standingsLogoTotm.v1 = static_cast<float>(top + h) / kAtlasSize;
             }
         }
     }
@@ -994,6 +1060,16 @@ void Quad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, 
 {
     const Vertex a{ x0, y0, u0, v0, color }, b{ x1, y0, u1, v0, color };
     const Vertex c{ x1, y1, u1, v1, color }, d{ x0, y1, u0, v1, color };
+    g_batch.insert(g_batch.end(), { a, b, c, a, c, d });
+}
+
+// The same, leant over (italic): the top edge slant x its height further right than the bottom edge,
+// about the middle at mid (a line's middle: the text keeps its place).
+void SlantedQuad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint32_t color, float slant, float mid)
+{
+    const float top = slant * (mid - y0), bottom = slant * (mid - y1);
+    const Vertex a{ x0 + top, y0, u0, v0, color }, b{ x1 + top, y0, u1, v0, color };
+    const Vertex c{ x1 + bottom, y1, u1, v1, color }, d{ x0 + bottom, y1, u0, v1, color };
     g_batch.insert(g_batch.end(), { a, b, c, a, c, d });
 }
 
@@ -1301,6 +1377,8 @@ struct RowDef {
     bool             clock = false;          // Slider: hours, shown as a time of day (HH:MM)
     int              column = -1;            // starts this column of its tab (later rows follow it)
     int Config::*    pad = nullptr;          // Pad: a gamepad::Control, picked by pressing it
+    bool             dropdown = false;       // Choice: shown as a dropdown list (picked from it) instead of < VALUE >
+    bool             child = false;          // a setting of the row above it: its label set in, a faint line down to it
 
     RowDef Col(int index) const
     {
@@ -1325,6 +1403,18 @@ struct RowDef {
     {
         RowDef def = *this;
         def.help = text;
+        return def;
+    }
+    RowDef Dropdown() const
+    {
+        RowDef def = *this;
+        def.dropdown = true;
+        return def;
+    }
+    RowDef Child() const
+    {
+        RowDef def = *this;
+        def.child = true;
         return def;
     }
     RowDef Locked() const
@@ -1371,6 +1461,13 @@ RowDef Choice3(int tab, const char* section, const char* label, int Config::* op
     RowDef def = Choice(tab, section, label, nullptr, first, second);
     def.option = option;
     def.thirdText = third;
+    return def;
+}
+
+RowDef Choice2(int tab, const char* section, const char* label, int Config::* option, const char* first, const char* second)
+{
+    RowDef def = Choice(tab, section, label, nullptr, first, second);
+    def.option = option;
     return def;
 }
 
@@ -1444,6 +1541,13 @@ const RowDef kRows[] = {
         .Help("Tones down how much the view swings as you lean forward and back: the camera's move along the "
               "bike and its tilt on it are cut by this much (100%: held where it usually sits). The bike's own "
               "pitching is Pitch lock's, the bumps Steadiness's. Off: as the game moves it."),
+    Slider(kTabFirstPerson, nullptr,           "Keep bike in view",    &Config::keepFrontInView,  0.0,   1.0,  0.01, 100.0, 0, "%", "Off")
+        .Help("Keeps the front end of your bike on screen, so over jumps and through whips you can see what the "
+              "bike is doing. When the front would drop out of the view (landing nose down, a whip, a steep face), "
+              "the head tilts down and turns toward it, smoothly; looking ahead as usual otherwise. 50%: the front "
+              "fender kept just inside the edge. Higher: kept further into the picture - at 100% in the air the "
+              "fender sits half way down the screen, the whole front end in view. Lower: it may drop further out. "
+              "Lets go in a crash, and while you look left, right or back."),
     Slider(kTabFirstPerson, "HEAD POSITION",   "Head forward / back",  &Config::headForward,      -3.0,  3.0,  0.01, 1.0,   2, " m")
         .Help("Moves your eyes forward (+) or back (-) along the bike."),
     Slider(kTabFirstPerson, nullptr,           "Head height",          &Config::headHeight,       -3.0,  3.0,  0.01, 1.0,   2, " m")
@@ -1572,16 +1676,21 @@ const RowDef kRows[] = {
     Toggle(kTabGraphics, nullptr,           "Ground shading",       &Config::shadowGround)
         .Help("Detailed shadows: the ground turned away from the sun (berm faces, the back of jumps) is "
               "shaded. No cost either way."),
-    Slider(kTabGraphics, nullptr,           "Ground brightness",    &Config::groundBrightness, 1.0,   3.0,   0.05,   100.0,  0, "%", "Normal")
+    Slider(kTabGraphics, nullptr,           "Dirt brightness",      &Config::groundBrightness, 1.0,   3.0,   0.05,   100.0,  0, "%", "Normal")
         .Help("Brightens only the ground, its dark places the most: berm faces and ruts in deep shade. Sand gets less, so it doesn't go white. Bikes, "
               "riders, objects and the sky stay as they are."),
-    Slider(kTabGraphics, nullptr,           "Dirt color",           &Config::dirtColor,        0.0,   2.0,   0.05,   100.0,  0, "%", nullptr)
+    Slider(kTabGraphics, nullptr,           "Dirt vibrance",        &Config::dirtColor,        0.0,   2.0,   0.05,   100.0,  0, "%", nullptr)
         .Help("How strong the dirt's color is. 100% is how the track has it; higher is richer and browner, "
               "lower is grayer. Only the dirt: sand, grass, snow, bikes, riders, objects and the sky stay as they are."),
     Choice3(kTabGraphics, nullptr,          "Dirt shade",           &Config::dirtShade,        "DEFAULT", "BROWN", "RED CLAY")
         .Help("The dirt's color. DEFAULT is how the track has it; BROWN is a rich dark brown, RED CLAY a red "
               "clay track. Each keeps the dirt's own light and shade. Only the dirt: sand, grass, snow, bikes, "
               "riders, objects and the sky stay as they are. No cost either way."),
+    Toggle(kTabGraphics, nullptr,           "Tilled dirt",          &Config::tilledDirt)
+        .Help("The dirt freshly worked into rows that follow the track, with loose clumps. The rows are learnt "
+              "from riding: your own, and everyone else's when the game's Record Demo setting is on. They fill "
+              "in as the track is ridden (a lap or so); dirt nobody has ridden yet is just churned. Sand and grass "
+              "stay as they are."),
     Choice3(kTabGraphics, nullptr,          "Shadow resolution",    &Config::shadowResolution, "2048", "4096", "8192")
         .Help("Detailed shadows: how sharp they are, near and far. Higher is sharper, at the cost of "
               "graphics memory and speed (8192 is for high-end graphics cards)."),
@@ -1607,11 +1716,13 @@ const RowDef kRows[] = {
     Slider(kTabGraphics, nullptr,           "Texture LOD bias",     &Config::textureLodBias,   -2.0,  0.0,   0.05,   1.0,    2, "")
         .Help("Below 0 uses sharper texture detail further away. Too low shimmers in motion; "
               "-0.5 is a good start with 16x anisotropic."),
-    Toggle(kTabGraphics, "GROUND & TIRES",  "Better dirt",          &Config::ultraGraphics)
-        .Help("More detail in the ground: the dirt's grain and clods reach five times further out, its "
-              "bumps catch the sun more strongly, and the track gets patches of lighter, drier and darker, "
-              "richer dirt across it, like real ground. Builds on Dirt detail (below). Made to cost about "
-              "what Dirt detail alone always did.")
+    Choice4(kTabGraphics, "GROUND & TIRES", "Dirt texture",         &Config::dirtTexture, "DEFAULT", "HARDPACK", "MULCHY", "ROCKY")
+        .Help("The ground's texture. DEFAULT: Dirt detail's own (below). HARDPACK: firm, crumbly dirt with "
+              "pebbles and small clods. MULCHY: a dark mulch mat of shredded bark fibres, with bright reddish "
+              "slivers through it. ROCKY: gritty brown soil with small stones scattered well apart. Hardpack, "
+              "Mulchy and Rocky also reach five times further out, catch the sun more strongly, and lay patches "
+              "of lighter, drier and darker, damper ground across the track. All build on Dirt detail; Hardpack "
+              "costs about what Dirt detail alone always did, Mulchy and Rocky a little more.")
         .Col(2),
     Slider(kTabGraphics, nullptr,           "Dirt detail",          &Config::dirtDetail,       0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
         .Help("Adds fine high-resolution grain, pebbles and clods to the track surface up close, "
@@ -1759,6 +1870,18 @@ const RowDef kRows[] = {
               "miss a gate don't count as a best (the G turns amber). Move the mouse over it: drag it to "
               "move it, drag its corner to resize it, and click the pin beside it to pin it where it is "
               "(click again to unpin)."),
+    Toggle(kTabOther, nullptr,          "Standings",                 &Config::standings)
+        .Help("The race's top ten, as on TV: each rider's place, number, name and how many seconds behind the "
+              "leader (at the last timing gate both have passed; a lapped rider shows the laps down), with the "
+              "leader's lap. Counted by the mod from the track's own timing gates and the replay the game "
+              "records while you play - so the game's Record Demo setting has to be on, and it starts once the "
+              "track is known (riding through a few of its timing gates, or sitting in its start gate). Move "
+              "the mouse over it: drag it to move it, drag its bottom right corner to resize it, the pin "
+              "beside it pins it."),
+    Choice3(kTabOther, nullptr,         "Standings skin",            &Config::standingsSkin, "DEFAULT", "MONSTER SX", "TOP OF THE MOTO").Dropdown().Child()
+        .Help("How the standings look. DEFAULT: see-through, no logos - just the riders over the race. MONSTER "
+              "SX: the Monster Energy Supercross broadcast's look, with its logo - for streaming races. TOP OF "
+              "THE MOTO: black and red, the Top of the Moto Media logo over it."),
     Toggle(kTabOther, "GAMER TAGS",     "Gamer tags",                &Config::gamerTags)
         .Help("The other riders' names over their heads, online and off. They come from the replay the game "
               "records while you play, so the game's own Record Demo setting has to be on. Hidden behind "
@@ -1767,6 +1890,9 @@ const RowDef kRows[] = {
         .Help("How far away riders' names still show."),
     Slider(kTabOther, nullptr,          "Tag size",                  &Config::gamerTagSize,     0.5,   2.0,   0.05,   100.0,  0, "%")
         .Help("How big the names are. They get smaller with distance."),
+    Toggle(kTabOther, nullptr,          "Race position",             &Config::gamerTagPlace)
+        .Help("Each rider's place in the race in front of their name, counted from the track's timing gates "
+              "as the standings are (it shows once the track is known and the riders have crossed a gate)."),
     Toggle(kTabOther, "WINDOW",         "Fullscreen window",         &Config::fullscreenWindow)
         .Help("With the game in windowed mode, makes its window cover the whole screen with no border "
               "(borderless fullscreen): Alt+Tab stays instant. Off puts the window back as it was. "
@@ -1809,11 +1935,13 @@ const RowDef kRows[] = {
               "loudness; heard right away. Not in the snow (it has its own tire sound)."),
 
     // ======== WEATHER ========
-    Choice3(kTabWeather, "WEATHER",       "Weather",                   &Config::weather, "NONE", "RAIN", "SNOW")
+    Choice4(kTabWeather, "WEATHER",       "Weather",                   &Config::weather, "NONE", "RAIN", "SNOW", "AUTUMN")
         .Help("The weather, one at a time. RAIN: drops falling all around you and splashing on the "
               "ground under a dark, overcast sky, the dirt soaked and darker, puddles that reflect the sky "
               "and the bikes, and a wet shine on every bike and rider. SNOW: the ground turns white "
               "(thinner on steep slopes, your ruts dig through it to the dirt) under a grey, overcast sky. "
+              "AUTUMN: leaves of every autumn color falling and tumbling around you, lying on the ground "
+              "(fewer where the ruts are), and your tire throwing leaves and sticks with the dirt. "
               "Each shows its own settings below. Needs the shaders on (GRAPHICS)."),
     Slider(kTabWeather, "RAIN",           "Rainfall",                  &Config::rainfall,         0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
         .Help("How hard it rains: the drops falling around you (they streak past as you ride) and "
@@ -1867,6 +1995,17 @@ const RowDef kRows[] = {
         .Help("How loud your tires sound in the snow: a soft hush, like brushing soft snow, as they roll through it, "
               "a little louder and brighter at speed, silent standing still and in the air. Played "
               "beside the game's own sound, and quiet while the game is in the background."),
+    Slider(kTabWeather, "AUTUMN",         "Leaves on ground",          &Config::leafAmount,       0.0,   1.0,   0.01,   100.0,  0, "%", "None")
+        .Help("How many fallen leaves lie on the ground: reds, oranges, yellows and browns, scattered over "
+              "the dirt and the grass, fewer where the ruts are. At 0% the ground is bare."),
+    Slider(kTabWeather, nullptr,          "Leaf fall",                 &Config::leafFall,         0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
+        .Help("How many leaves fall around you, tumbling and fluttering down (they drift past as you ride). "
+              "Off keeps the leaves on the ground and nothing falling."),
+    Slider(kTabWeather, nullptr,          "Wind",                      &Config::leafWind,         0.0,   1.0,   0.01,   100.0,  0, "%", "Calm")
+        .Help("How hard the wind blows the falling leaves sideways."),
+    Slider(kTabWeather, nullptr,          "Leaf roost",                &Config::leafRoost,        0.0,   1.0,   0.01,   100.0,  0, "%", "Dirt")
+        .Help("How much of what your tire throws is leaves and sticks rather than dirt clods: leaves "
+              "fluttering down slowly, sticks tumbling. Needs Roost on (GRAPHICS)."),
 };
 constexpr int kRowCount = static_cast<int>(sizeof kRows / sizeof kRows[0]);
 
@@ -1876,6 +2015,9 @@ constexpr int kFirstRowItem = 1;
 
 struct PanelState {
     bool   open         = false;
+    int    dropRow      = -1;         // the row whose dropdown list is open (-1 none), and where its list is
+    float  dropX = 0, dropY = 0, dropW = 0, dropItemH = 0;
+    int    dropCount    = 0;
     float  offsetX = 0, offsetY = 0;  // where it's been dragged to, from its usual place (kept while the game runs)
     bool   moving       = false;      // being dragged by its top edge or its logo
     float  grabX = 0, grabY = 0;      // the mouse against the offset when the drag began
@@ -2161,7 +2303,8 @@ double Seconds()
 }
 
 std::atomic<bool> g_menuOpen{ false };  // read by the window procedure (the window's thread)
-extern std::atomic<int> g_timerHot[4];  // (the lap timer's, below)
+extern std::atomic<int> g_timerHot[4];      // (the lap timer's, below)
+extern std::atomic<int> g_standingsHot[4];  // (the standings', below)
 void SetTimerHot(float x, float y, float w, float h);
 std::atomic<int>  g_wheelDelta{ 0 };    // the mouse wheel while the menu is open (WHEEL_DELTA a notch)
 #ifdef _WIN32
@@ -2203,6 +2346,13 @@ LRESULT CALLBACK PanelWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
         const int x = static_cast<short>(LOWORD(lParam)), y = static_cast<short>(HIWORD(lParam));
         if (x >= g_timerHot[0].load() && y >= g_timerHot[1].load() && x < g_timerHot[0].load() + g_timerHot[2].load() &&
             y < g_timerHot[1].load() + g_timerHot[3].load())
+            return 0;
+    }
+    if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) && !g_menuOpen.load(std::memory_order_relaxed) &&
+        g_standingsHot[2].load() > 0) {
+        const int x = static_cast<short>(LOWORD(lParam)), y = static_cast<short>(HIWORD(lParam));
+        if (x >= g_standingsHot[0].load() && y >= g_standingsHot[1].load() && x < g_standingsHot[0].load() + g_standingsHot[2].load() &&
+            y < g_standingsHot[1].load() + g_standingsHot[3].load())
             return 0;
     }
     if (g_menuOpen.load(std::memory_order_relaxed)) {
@@ -2545,7 +2695,10 @@ bool WeatherRowHidden(const RowDef& def, const Config& cfg)
                          def.number == &Config::waterSpray;
     const bool snowRow = def.number == &Config::snowAmount || def.number == &Config::snowfall || def.number == &Config::snowWind || def.number == &Config::snowSound ||
                          def.number == &Config::snowTires;
-    return (rainRow && cfg.weather != kWeatherRain) || (snowRow && cfg.weather != kWeatherSnow);
+    const bool autumnRow = def.number == &Config::leafAmount || def.number == &Config::leafFall ||
+                           def.number == &Config::leafWind || def.number == &Config::leafRoost;
+    return (rainRow && cfg.weather != kWeatherRain) || (snowRow && cfg.weather != kWeatherSnow) ||
+           (autumnRow && cfg.weather != kWeatherAutumn) || (def.option == &Config::standingsSkin && !cfg.standings);
 }
 
 bool RowShown(int i)
@@ -2750,7 +2903,7 @@ bool RowInactive(const RowDef& def, const Config& cfg)
     }
     if (def.option == &Config::helmetMount)
         return cfg.replayCamera != 2;
-    if (def.number == &Config::gamerTagDistance || def.number == &Config::gamerTagSize)
+    if (def.number == &Config::gamerTagDistance || def.number == &Config::gamerTagSize || def.flag == &Config::gamerTagPlace)
         return !cfg.gamerTags;
     if (def.tab == kTabGraphics) {  // the shaders' rows: off with the master switch, or what they refine
         if (def.flag == &Config::shaders)
@@ -2759,7 +2912,7 @@ bool RowInactive(const RowDef& def, const Config& cfg)
             return true;
         if (def.flag == &Config::moveSun || def.flag == &Config::hideGameFlare || def.number == &Config::nightBrightness)
             return cfg.timeOfDay < 0;
-        if (def.flag == &Config::ultraGraphics)  // (it builds on the dirt detail)
+        if (def.option == &Config::dirtTexture)  // (it builds on the dirt detail)
             return cfg.dirtDetail <= 0;
         if (def.number == &Config::shadowLength)  // (screen-space: only without the shadow map)
             return cfg.shadows <= 0 || cfg.shadowMap;
@@ -3553,6 +3706,12 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
 
     const size_t clipBegin = g_batch.size();
     const bool mouseInBox = in.Inside(boxX, boxY, boxW, boxH);
+    // An open dropdown's list lies over the rows below it: they don't take the mouse while it's over it.
+    if (g_panel.dropRow >= 0 && (g_panel.dropRow >= kRowCount || !RowShown(g_panel.dropRow)))
+        g_panel.dropRow = -1;
+    const int dropBefore = g_panel.dropRow;
+    const bool overDrop = dropBefore >= 0 && in.Inside(g_panel.dropX, g_panel.dropY, g_panel.dropW, g_panel.dropItemH * g_panel.dropCount);
+    bool dropToggled = false;
     float y = boxY + topPad - g_panel.scroll;
     int item = kFirstRowItem, lastTab = -1;
     const char* lastSection = nullptr;
@@ -3590,7 +3749,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
         const uint32_t labelColor = inactive ? kDim : kLabel;
         const uint32_t valueColor = inactive ? kDim : White(1.0f);
         const float hx = boxX + S(6), hw = boxW - S(12);  // the row's hover area: the box's width
-        const bool hot = visible && mouseInBox && in.Inside(hx, y, hw, rowH);
+        const bool hot = visible && mouseInBox && !overDrop && in.Inside(hx, y, hw, rowH);
         if (hot && in.pressed)
             g_panel.selected = thisItem;
         const bool active = g_panel.dragging == i;
@@ -3605,7 +3764,52 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             Marker(boxX + S(14), y + S(10), rowH - S(20));
         OfferHelp(def.help, std::fmax(y, boxY), std::fmin(y + rowH, boxB), hx, hw, hot, focused);
         const float midY = std::round(y + rowH * 0.5f);
-        Text(kFontLabel, cx, y + std::round((rowH - LineHeight(kFontLabel)) * 0.5f), def.label, labelColor, 0);
+        float labelX = cx;
+        if (def.child) {
+            // Set in under the row above, a faint line from under that one's label down and round to this one's.
+            labelX = cx + S(34);
+            // One unbroken stroke - down, round a quarter circle, along - its edges feathered over a pixel and
+            // its centre on a pixel's middle, so it's even all the way (no joins, no round ends piled up).
+            const uint32_t faint = Rgba(255, 255, 255, 0.24f);
+            const float w = std::fmax(1.25f, S(2.0f)), r = std::round(S(10));
+            const float lineX = std::floor(cx + S(10)) + 0.5f, endY = midY + 0.5f;
+            const float top = y - std::round((rowH - LineHeight(kFontLabel)) * 0.5f) + S(4);  // (just under the label above)
+            const float endX = labelX - S(8);
+            constexpr int kBend = 24;
+            float pts[(kBend + 3) * 2];
+            int n = 0;
+            const auto Add = [&](float x, float yy) { pts[n * 2] = x; pts[n * 2 + 1] = yy; ++n; };
+            Add(lineX, top);
+            for (int k = 0; k <= kBend; ++k) {
+                const float a = 1.5707963f * k / kBend;
+                Add(lineX + r - r * std::cos(a), endY - r + r * std::sin(a));
+            }
+            Add(endX, endY);
+            const float core = std::fmax(w - 1.0f, 0.0f) * 0.5f, outer = core + 1.0f, uv = 4.0f / kAtlasSize;
+            const uint32_t clear = faint & 0x00FFFFFFu;
+            for (int k = 0; k + 1 < n; ++k) {
+                // (Across the stroke at each end of this piece: square to the way it runs there.)
+                float nx[2], ny[2];
+                for (int j = 0; j < 2; ++j) {
+                    const int at = k + j, from = at > 0 ? at - 1 : at, to = at + 1 < n ? at + 1 : at;
+                    const float dx = pts[to * 2] - pts[from * 2], dy = pts[to * 2 + 1] - pts[from * 2 + 1];
+                    const float len = std::fmax(1e-4f, std::sqrt(dx * dx + dy * dy));
+                    nx[j] = -dy / len;
+                    ny[j] = dx / len;
+                }
+                const float x0 = pts[k * 2], y0 = pts[k * 2 + 1], x1 = pts[k * 2 + 2], y1 = pts[k * 2 + 3];
+                const auto Band = [&](float from, float to, uint32_t c0, uint32_t c1) {
+                    const Vertex a{ x0 + nx[0] * from, y0 + ny[0] * from, uv, uv, c0 }, b{ x1 + nx[1] * from, y1 + ny[1] * from, uv, uv, c0 };
+                    const Vertex c{ x1 + nx[1] * to, y1 + ny[1] * to, uv, uv, c1 }, d{ x0 + nx[0] * to, y0 + ny[0] * to, uv, uv, c1 };
+                    g_batch.insert(g_batch.end(), { a, b, c, a, c, d });
+                };
+                if (core > 0)
+                    Band(-core, core, faint, faint);
+                Band(core, outer, faint, clear);
+                Band(-core, -outer, faint, clear);
+            }
+        }
+        Text(kFontLabel, labelX, y + std::round((rowH - LineHeight(kFontLabel)) * 0.5f), def.label, labelColor, 0);
         if (def.badge) {
             // A small red-outlined tag right after the label.
             const float tagX = cx + TextWidth(kFontLabel, def.label, 0) + S(14);
@@ -3700,7 +3904,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
         } else {
             // A choice of two to four: < VALUE > with a bar under it, a segment per option.
             const char* options[4] = { def.offText, def.onText, def.thirdText, def.fourthText };
-            const int count = def.option ? (def.fourthText ? 4 : 3) : 2;
+            const int count = def.option ? (def.fourthText ? 4 : def.thirdText ? 3 : 2) : 2;
             const auto Current = [&]() { return def.option ? cfg.*def.option : (cfg.*def.flag ? 1 : 0); };
             const auto Pick = [&](int o) {
                 if (def.option)
@@ -3711,6 +3915,37 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             float widest = 0;
             for (int o = 0; o < count; ++o)
                 widest = std::fmax(widest, TextWidth(kFontValue, options[o], 0));
+            if (def.dropdown) {
+                // A box with the choice in it and an arrow; clicked, its list opens under it (drawn after the
+                // rows, over them). The arrow keys still step through it.
+                const float dw = std::fmax(S(200), widest + S(60)), dh = S(32);
+                const float dx = right - dw, dy = std::round(midY - dh * 0.5f);
+                const bool boxHot = hot && in.mx >= dx && in.mx < dx + dw;
+                const int now0 = Current();
+                if ((boxHot && in.pressed) || (focused && in.activate)) {
+                    g_panel.dropRow = g_panel.dropRow == i ? -1 : i;
+                    dropToggled = true;
+                }
+                if (focused && in.step)
+                    Pick(Clamp(now0 + (in.step > 0 ? 1 : -1), 0, count - 1));
+                const bool open = g_panel.dropRow == i;
+                RoundedRect(dx, dy, dw, dh, S(3), open ? kAccent : (boxHot ? Rgba(196, 196, 202, 1.0f) : kOutline));
+                RoundedRect(dx + thin, dy + thin, dw - 2 * thin, dh - 2 * thin, std::fmax(0.0f, S(3) - thin), Rgba(14, 14, 16, 1.0f));
+                const char* shownText = options[Clamp(Current(), 0, count - 1)];
+                Text(kFontValue, dx + S(14), dy + std::round((dh - LineHeight(kFontValue)) * 0.5f), shownText, valueColor, 0);
+                Chevron(dx + dw - S(18), dy + dh * 0.5f, S(5), open ? 2 : 3, stroke, open ? kAccentHot : White(0.9f));
+                if (open) {
+                    g_panel.dropX = dx;
+                    g_panel.dropY = dy + dh + S(2);
+                    g_panel.dropW = dw;
+                    g_panel.dropItemH = dh;
+                    g_panel.dropCount = count;
+                }
+                if (kept)
+                    g_keepRanges.push_back({ keptBegin, g_batch.size() });
+                y += rowH;
+                continue;
+            }
             const float vw = std::fmax(S(160), widest + S(40)), vh = S(30), arrowW = S(26);
             const float vx = right - arrowW - vw, vy = std::round(midY - vh * 0.5f) - S(3);
             const bool leftHot = hot && in.mx >= vx - arrowW && in.mx < vx;
@@ -3751,6 +3986,27 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             g_keepRanges.push_back({ keptBegin, g_batch.size() });
         y += rowH;
     }
+    // The open dropdown's list, over the rows: a click on an item picks it; anywhere else closes it.
+    if (g_panel.dropRow >= 0) {
+        const RowDef& d = kRows[g_panel.dropRow];
+        const char* options[4] = { d.offText, d.onText, d.thirdText, d.fourthText };
+        const int count = std::min(g_panel.dropCount, 4);
+        const int current = d.option ? cfg.*d.option : 0;
+        const float lx = g_panel.dropX, ly = g_panel.dropY, lw = g_panel.dropW, ih = g_panel.dropItemH;
+        RoundedRect(lx - thin, ly - thin, lw + 2 * thin, ih * count + 2 * thin, S(3), kOutline);
+        for (int o = 0; o < count; ++o) {
+            const float iy = ly + ih * o;
+            const bool itemHot = in.Inside(lx, iy, lw, ih);
+            Rect(lx, iy, lw, ih, o == current ? kAccent : (itemHot ? Rgba(46, 46, 52, 1.0f) : Rgba(16, 16, 18, 1.0f)));
+            Text(kFontValue, lx + S(14), iy + std::round((ih - LineHeight(kFontValue)) * 0.5f), options[o] ? options[o] : "", White(0.95f), 0);
+            if (itemHot && in.pressed && d.option && dropBefore >= 0) {
+                SetOption(cfg.*d.option, o);
+                g_panel.dropRow = -1;
+            }
+        }
+    }
+    if (in.pressed && dropBefore >= 0 && !dropToggled && !overDrop)
+        g_panel.dropRow = -1;
     if (g_panel.notes) {
         LayoutNotes(g_panel.notesPage, cx, boxY + notesBarH + S(14) - g_panel.scroll, cw, true, s, boxY + notesBarH - S(60),
                     boxB + S(10));
@@ -4054,13 +4310,16 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             if (!cfg.shaders)
                 snprintf(readout, sizeof readout, "WEATHER NEEDS THE SHADERS ON (GRAPHICS TAB)");
             else if (cfg.weather == kWeatherNone)
-                snprintf(readout, sizeof readout, "NO WEATHER   \xB7   CHOOSE RAIN OR SNOW");
+                snprintf(readout, sizeof readout, "NO WEATHER   \xB7   CHOOSE RAIN, SNOW OR AUTUMN");
             else if (cfg.weather == kWeatherRain)
                 snprintf(readout, sizeof readout, cfg.lightning > 0.0
                              ? "RAIN ON   \xB7   RAINFALL %.0f%%   \xB7   WETNESS %.0f%%   \xB7   LIGHTNING %.0f%%"
                              : "RAIN ON   \xB7   RAINFALL %.0f%%   \xB7   WETNESS %.0f%%   \xB7   PUDDLES %.0f%%",
                          cfg.rainfall * 100.0, cfg.wetness * 100.0,
                          cfg.lightning > 0.0 ? cfg.lightning * 100.0 : cfg.puddles * 100.0);
+            else if (cfg.weather == kWeatherAutumn)
+                snprintf(readout, sizeof readout, "AUTUMN ON   \xB7   LEAVES %.0f%%   \xB7   LEAF FALL %.0f%%", cfg.leafAmount * 100.0,
+                         cfg.leafFall * 100.0);
             else
                 snprintf(readout, sizeof readout, "SNOW ON   \xB7   SNOWFALL %.0f%%   \xB7   WIND %.0f%%", cfg.snowfall * 100.0,
                          cfg.snowWind * 100.0);
@@ -5019,6 +5278,22 @@ void TextScaled(FontId font, float x, float y, const char* text, uint32_t color,
     }
 }
 
+// Text k times its size, italic (slant: how far right per pixel up; 0.2 ~ 11 degrees).
+void TextSlanted(FontId font, float x, float y, const char* text, uint32_t color, float k, float slant)
+{
+    float pen = x;
+    y = std::round(y);
+    const float mid = y + 0.5f * g_fonts[font].lineHeight * k;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p; ++p) {
+        const Glyph& g = g_fonts[font].glyphs[*p];
+        if (g.valid && *p != ' ') {
+            const float gx = pen + g.bearing * k;
+            SlantedQuad(gx, y, gx + g.width * k, y + g.height * k, g.u0, g.v0, g.u1, g.v1, color, slant, mid);
+        }
+        pen += g.advance * k;
+    }
+}
+
 // A time as m:ss.cc (hundredths, cut not rounded, as a lap timer counts), or blanks.
 void FormatLapTime(double seconds, char* out, size_t size)
 {
@@ -5065,7 +5340,31 @@ void SetTimerHot(float x, float y, float w, float h)
 // Each frame (menu open or not): your bike's place to the timer.
 void LapTimerUpdate(double now)
 {
-    if (!GetConfig().lapTimer) {
+    // The standings (the board, or the places on the gamer tags): the recording read for them, and the
+    // track's gates handed on once it's told.
+    const Config& boardCfg = GetConfig();
+    const bool board = boardCfg.standings || (boardCfg.gamerTags && boardCfg.gamerTagPlace);
+    gamertags::FeedStandings(board);
+    // The track the game's recording names: the lap timer takes it (it can't tell a stadium's tracks
+    // apart by their start gate).
+    {
+        static unsigned trackSerial = 0;
+        std::string name;
+        if (gamertags::RecordedTrack(name, trackSerial))
+            laptimer::SetTrackName(name);
+    }
+    if (board) {
+        static unsigned sent = 0;
+        const unsigned id = laptimer::CourseId();
+        if (id != 0 && id != sent) {
+            std::vector<double> gates;
+            std::vector<int> first, normal;
+            if (laptimer::CourseOf(gates, first, normal))
+                standings::SetCourse(id, gates, first, normal);
+            sent = id;
+        }
+    }
+    if (!GetConfig().lapTimer && !board) {
         g_pausePresses = 0;
         return;
     }
@@ -5315,6 +5614,445 @@ void LapTimerFrame(HWND window, double now)
     RestoreState(saved);
 }
 
+// ---- The standings (Config::standings, standings.h) ---------------------------------------------
+// In the Monster Energy Supercross broadcast's look: a charcoal card, the series' logo in the title bar
+// beside Standings and the leader's lap, a blue rule, the columns (BEHIND LEADER, SEC), then the top
+// ten on dark rows - the place, the number on a blue tag, the name, and the seconds behind the leader
+// (-13.156; a lapped rider -1 LAP). Yours tinted Monster green. Moved, resized and pinned as the lap
+// timer is.
+LapTimerPlace g_boardPlace;
+bool          g_boardPlaceLoaded = false;
+TimerDrag     g_boardDrag;
+KeyState      g_boardMouse;
+std::atomic<int> g_standingsHot[4] = { 0, 0, 0, 0 };
+
+// A bike maker's colour (standings::Maker), for its rider's arrow.
+uint32_t MakerColour(int maker)
+{
+    static const uint32_t kColours[] = {
+        Rgba(150, 152, 160, 1.0f),  // not known
+        Rgba(255, 106, 0, 1.0f),    // KTM
+        Rgba(230, 0, 18, 1.0f),     // Honda (pure red)
+        Rgba(24, 84, 220, 1.0f),    // Yamaha
+        Rgba(82, 200, 34, 1.0f),    // Kawasaki
+        Rgba(255, 214, 0, 1.0f),    // Suzuki
+        Rgba(236, 238, 244, 1.0f),  // Husqvarna
+        Rgba(204, 0, 34, 1.0f),     // GasGas
+        Rgba(0, 166, 226, 1.0f),    // TM
+        Rgba(232, 36, 44, 1.0f),    // Beta
+        Rgba(0, 88, 176, 1.0f),     // Sherco
+        Rgba(196, 198, 206, 1.0f),  // Triumph
+        Rgba(250, 42, 85, 1.0f),    // Ducati (#FA2A55, red-pink: told apart from Honda's)
+    };
+    return maker >= 0 && maker < static_cast<int>(sizeof kColours / sizeof kColours[0]) ? kColours[maker] : kColours[0];
+}
+
+void StandingsFrame(HWND window, double now)
+{
+    static double hiddenSince = -1.0;
+    const bool hide = !SceneOnScreen() || GameMenuPageShown();
+    if (!hide)
+        hiddenSince = -1.0;
+    else if (hiddenSince < 0.0)
+        hiddenSince = now;
+    const auto NotHot = [] {
+        for (auto& v : g_standingsHot)
+            v = 0;
+    };
+    if (!GetConfig().standings || (hide && now - hiddenSince >= 0.25)) {
+        NotHot();
+        g_boardDrag = TimerDrag{};
+        return;
+    }
+    // What it says (the board copied only when it has changed).
+    static standings::Board board;
+    static unsigned version = 0;
+    const bool have = standings::Current(board, version);
+    RECT client;
+    if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
+        return;
+    const int width = client.right, height = client.bottom;
+    const float scale = std::round(Clamp(std::fmin(height / 1080.0f, width / 1440.0f), 0.6f, 2.0f) * 20.0f) / 20.0f;
+    if (!g_boardPlaceLoaded) {
+        g_boardPlace = ReadStandingsPlace();
+        g_boardPlaceLoaded = true;
+    }
+    SubclassWindow(window);
+    SavedState saved;
+    SaveState(saved);
+    if (!EnsureResources(scale)) {
+        RestoreState(saved);
+        return;
+    }
+    const int rows = have ? static_cast<int>(board.rows.size()) : 1;
+    const int skin = GetConfig().standingsSkin;
+    // (Title bar and column strip; Top of the Moto: its logo over those; the default: its title alone.)
+    const float headU = skin == 1 ? 48.0f : skin == 2 ? 106.0f : 28.0f;
+    const float ui = Clamp(height / 1080.0f, 0.6f, 2.0f);
+    const auto Lay = [&](float& x, float& y, float& w, float& h, float& u, float& pin, float& pinX, float& pinY) {
+        u = ui * static_cast<float>(g_boardPlace.size);
+        w = std::round(270.0f * u);
+        h = std::round((headU + 23.0f * rows) * u);
+        pin = std::round(std::fmax(14.0f * ui, 20.0f * u));
+        const float maxX = std::fmax(0.0f, width - w - pin - 4.0f * ui), maxY = std::fmax(0.0f, height - h);
+        x = std::round(Clamp(static_cast<float>(g_boardPlace.x) * width, 0.0f, maxX));
+        y = std::round(Clamp(static_cast<float>(g_boardPlace.y) * height, 0.0f, maxY));
+        pinX = x + w + std::round(4.0f * ui);
+        pinY = y;
+    };
+    float px, py, pw, ph, u, pin, pinX, pinY;
+    Lay(px, py, pw, ph, u, pin, pinX, pinY);
+    float mx = -1, my = -1;
+    const bool cursor = GameHasFocus() && GameCursorPos(mx, my) && mx >= 0 && my >= 0 && mx < width && my < height;
+    const bool wasDown = g_boardMouse.down;
+    PollKey(g_boardMouse, VK_LBUTTON, false, now);
+    const bool down = g_boardMouse.down, pressed = down && !wasDown, released = !down && wasDown;
+    const auto Inside = [&](float x, float y, float w, float h) { return cursor && mx >= x && mx < x + w && my >= y && my < y + h; };
+    const float grip = std::round(0.8f * pin);
+    if (pressed && Inside(pinX, pinY, pin, pin)) {
+        g_boardPlace.pinned = !g_boardPlace.pinned;
+        WriteStandingsPlace(g_boardPlace);
+    } else if (pressed && !g_boardPlace.pinned && Inside(px + pw - grip, py + ph - grip, grip, grip)) {
+        g_boardDrag.resizing = true;
+        g_boardDrag.grabFromLeft = std::fmax(8.0f, mx - px);
+        g_boardDrag.startSize = static_cast<float>(g_boardPlace.size);
+    } else if (pressed && !g_boardPlace.pinned && Inside(px, py, pw, ph)) {
+        g_boardDrag.dragging = true;
+        g_boardDrag.grabX = mx - px;
+        g_boardDrag.grabY = my - py;
+    }
+    if (down && cursor && g_boardDrag.dragging) {
+        g_boardPlace.x = Clamp((mx - g_boardDrag.grabX) / width, 0.0f, 1.0f);
+        g_boardPlace.y = Clamp((my - g_boardDrag.grabY) / height, 0.0f, 1.0f);
+    } else if (down && cursor && g_boardDrag.resizing) {
+        g_boardPlace.size = Clamp(g_boardDrag.startSize * std::fmax(8.0f, mx - px) / g_boardDrag.grabFromLeft, 0.4f, 4.0f);
+    }
+    if (released || !down) {
+        if (g_boardDrag.dragging || g_boardDrag.resizing)
+            WriteStandingsPlace(g_boardPlace);
+        g_boardDrag = TimerDrag{};
+    }
+    Lay(px, py, pw, ph, u, pin, pinX, pinY);
+    const bool busy = g_boardDrag.dragging || g_boardDrag.resizing;
+    const bool hover = busy || Inside(px, py, pw, ph) || Inside(pinX, pinY, pin, pin);
+    g_standingsHot[0] = static_cast<int>(g_boardPlace.pinned ? pinX : px);
+    g_standingsHot[1] = static_cast<int>(g_boardPlace.pinned ? pinY : py);
+    g_standingsHot[2] = static_cast<int>(g_boardPlace.pinned ? (hover ? pin : 0) : pinX + pin - px);
+    g_standingsHot[3] = static_cast<int>(g_boardPlace.pinned ? pin : ph);
+
+    g_batch.clear();
+    g_keepRanges.clear();
+    g_clips.clear();
+    const auto U = [u](float v) { return std::round(v * u); };
+    // (All of it italic, as the broadcast's.)
+    const auto Draw = [](FontId font, float x, float top, const char* str, uint32_t color, float size) {
+        const float k = g_fonts[font].lineHeight > 0 ? size / g_fonts[font].lineHeight : 1.0f;
+        TextSlanted(font, x, top, str, color, k, 0.2f);
+    };
+    const auto Wide = [](FontId font, const char* str, float size) {
+        const float k = g_fonts[font].lineHeight > 0 ? size / g_fonts[font].lineHeight : 1.0f;
+        return TextWidth(font, str, 0) * k;
+    };
+    // The places and their stripes stay put; each rider's line floats to its new place when the order
+    // changes (eased, ~0.3 s), as a TV board's. A rider new to the top ten comes up from the last place.
+    static float floatAt[256];
+    static bool  floatKnown[256] = {};
+    static double floatClock = -1.0;
+    const double floatDt = floatClock < 0 ? 0.0 : Clamp(now - floatClock, 0.0, 0.1);
+    floatClock = now;
+    const float follow = static_cast<float>(1.0 - std::exp(-12.0 * floatDt));
+    bool onBoard[256] = {};
+    bool anyKnown = false;
+    for (bool k : floatKnown)
+        anyKnown = anyKnown || k;
+    for (int i = 0; have && i < rows; ++i) {
+        const int s = board.rows[static_cast<size_t>(i)].slot;
+        if (s < 0 || s >= 256)
+            continue;
+        onBoard[s] = true;
+        if (!floatKnown[s]) {
+            floatKnown[s] = true;
+            floatAt[s] = anyKnown ? static_cast<float>(rows - 1) : static_cast<float>(i);
+        }
+        floatAt[s] += (static_cast<float>(i) - floatAt[s]) * follow;
+        if (std::fabs(floatAt[s] - static_cast<float>(i)) < 0.002f)
+            floatAt[s] = static_cast<float>(i);
+    }
+    for (int s = 0; s < 256; ++s)
+        floatKnown[s] = floatKnown[s] && onBoard[s];
+    // The default skin: see-through - the title, then the riders straight over the race, their text
+    // shadowed to read on anything; yours on a yellow band.
+    if (skin != 1 && skin != 2) {
+        const uint32_t white = Rgba(255, 255, 255, 1.0f), shade = Rgba(0, 0, 0, 0.65f), gold = Rgba(255, 196, 90, 1.0f);
+        const auto Shadowed = [&](FontId font, float x, float top, const char* str, uint32_t color, float size, float slant) {
+            const float k = g_fonts[font].lineHeight > 0 ? size / g_fonts[font].lineHeight : 1.0f;
+            const float o = std::fmax(1.0f, U(1.5f));
+            TextSlanted(font, x + o, top + o, str, shade, k, slant);
+            TextSlanted(font, x, top, str, color, k, slant);
+        };
+        const auto Width = [](FontId font, const char* str, float size) {
+            const float k = g_fonts[font].lineHeight > 0 ? size / g_fonts[font].lineHeight : 1.0f;
+            return TextWidth(font, str, 0) * k;
+        };
+        Shadowed(kFontSection, px + U(6), py + U(2), "Standings", white, U(22), 0.2f);
+        const float rowH = U(23), textPx = U(16), numPx = U(14);
+        const float firstRowY = py + U(28);
+        if (!have)
+            Shadowed(kFontSection, px + U(8), std::round(firstRowY + (rowH - U(12)) * 0.5f), "WAITING FOR THE RACE", Rgba(220, 222, 228, 1.0f), U(12), 0.0f);
+        // (The places stay put.)
+        for (int i = 0; have && i < rows; ++i) {
+            char place[8];
+            snprintf(place, sizeof place, "%d", i + 1);
+            const float ry = firstRowY + rowH * i;
+            Shadowed(kFontSection, px + U(22) - Width(kFontSection, place, textPx), std::round(ry + (rowH - textPx) * 0.5f), place, gold, textPx, 0.0f);
+        }
+        for (int i = 0; have && i < rows; ++i) {
+            const standings::Row& r = board.rows[static_cast<size_t>(i)];
+            const float slotAt = r.slot >= 0 && r.slot < 256 ? floatAt[r.slot] : static_cast<float>(i);
+            const float ry = std::round(firstRowY + rowH * slotAt);
+            const float mid = ry + rowH * 0.5f;
+            if (r.you)
+                Rect(px, ry + U(1), pw, rowH - U(2), Rgba(255, 200, 40, 0.55f));
+            // The number on a light tag, then its bike maker's arrow.
+            const float tagX = px + U(30), tagW = U(34), tagH = U(18);
+            Rect(tagX, std::round(mid - tagH * 0.5f), tagW, tagH, Rgba(236, 236, 240, 0.95f));
+            const char* number = r.number.empty() ? "-" : r.number.c_str();
+            {
+                const float k = g_fonts[kFontSection].lineHeight > 0 ? numPx / g_fonts[kFontSection].lineHeight : 1.0f;
+                TextSlanted(kFontSection, std::round(tagX + (tagW - Width(kFontSection, number, numPx)) * 0.5f), std::round(mid - numPx * 0.5f), number,
+                            Rgba(24, 24, 30, 1.0f), k, 0.15f);
+            }
+            {
+                const uint32_t c = MakerColour(r.maker);
+                const float ax = tagX + tagW + U(3), ah = U(7), aw = U(7);
+                const float uv = 4.0f / kAtlasSize;
+                const Vertex a{ ax, mid - ah, uv, uv, c }, b{ ax + aw, mid, uv, uv, c }, cc{ ax, mid + ah, uv, uv, c };
+                g_batch.insert(g_batch.end(), { a, b, cc });
+            }
+            char gap[24] = "";
+            if (i > 0 && r.lapsDown > 0)
+                snprintf(gap, sizeof gap, "-%d LAP%s", r.lapsDown, r.lapsDown > 1 ? "S" : "");
+            else if (i > 0)
+                snprintf(gap, sizeof gap, "-%.3f", r.gap);
+            const float gapW = Width(kFontSection, gap, textPx);
+            if (gap[0])
+                Shadowed(kFontSection, px + pw - U(8) - gapW, std::round(mid - textPx * 0.5f), gap, white, textPx, 0.0f);
+            std::string name = r.name.empty() ? std::string("Rider") : r.name;
+            const float nameX = tagX + tagW + U(14), room = px + pw - U(14) - std::fmax(gapW, U(56)) - nameX;
+            if (Width(kFontSection, name.c_str(), textPx) > room) {
+                while (name.size() > 1 && Width(kFontSection, (name + "..").c_str(), textPx) > room)
+                    name.pop_back();
+                name += "..";
+            }
+            Shadowed(kFontSection, nameX, std::round(mid - textPx * 0.5f), name.c_str(), white, textPx, 0.0f);
+        }
+    } else if (skin == 2) {
+        // Top of the Moto Media: black, its logo centred over the board, its red and white.
+        const uint32_t card = Rgba(4, 4, 4, 0.95f), barBack = Rgba(14, 14, 14, 0.96f);
+        const uint32_t rowA = Rgba(16, 16, 16, 0.95f), rowB = Rgba(9, 9, 9, 0.95f), divider = Rgba(74, 26, 26, 0.9f);
+        const uint32_t white = Rgba(255, 255, 255, 1.0f), grey = Rgba(150, 150, 150, 1.0f);
+        const uint32_t red = Rgba(232, 20, 20, 1.0f), redText = Rgba(255, 46, 40, 1.0f), yours = Rgba(232, 20, 20, 0.26f);
+        RoundedRect(px, py, pw, ph, U(4), card);
+        const float logoH = U(62);
+        if (g_standingsLogoTotm.valid) {
+            const float lh = U(54), lw = std::round(lh * g_standingsLogoTotm.w / g_standingsLogoTotm.h);
+            const float lx = std::round(px + (pw - lw) * 0.5f), ly = std::round(py + (logoH - lh) * 0.5f);
+            Quad(lx, ly, lx + lw, ly + lh, g_standingsLogoTotm.u0, g_standingsLogoTotm.v0, g_standingsLogoTotm.u1, g_standingsLogoTotm.v1, White(1.0f));
+        }
+        // Under it: STANDINGS, and the leader's lap on the right in red.
+        const float barY = py + logoH, barH = U(26);
+        Rect(px, barY, pw, barH, barBack);
+        char lapText[24];
+        if (have && board.lap > 0 && board.laps > 0)
+            snprintf(lapText, sizeof lapText, "LAP %d/%d", board.lap, board.laps);
+        else if (have && board.lap > 0)
+            snprintf(lapText, sizeof lapText, "LAP %d", board.lap);
+        else
+            snprintf(lapText, sizeof lapText, "RACE");
+        const float titlePx = U(19), lapPx = U(15);
+        Draw(kFontBoard, px + U(12), std::round(barY + (barH - titlePx) * 0.5f), "Standings", white, titlePx);
+        Draw(kFontBoard, px + pw - U(12) - Wide(kFontBoard, lapText, lapPx), std::round(barY + (barH - lapPx) * 0.5f), lapText, redText, lapPx);
+        // The columns, under a red rule.
+        const float stripY = barY + barH, stripH = U(18), smallPx = U(13), rule = std::fmax(1.0f, U(2));
+        Rect(px, stripY, pw, rule, red);
+        const float stripText = std::round(stripY + U(1) + (stripH - smallPx) * 0.5f);
+        Draw(kFontBoard, px + U(12), stripText, "BEHIND LEADER", white, smallPx);
+        Draw(kFontBoard, px + pw - U(12) - Wide(kFontBoard, "SEC", smallPx), stripText, "SEC", white, smallPx);
+        // The rows.
+        const float rowH = U(23), textPx = U(18), numPx = U(15);
+        const float firstRowY = stripY + stripH;
+        if (!have) {
+            Rect(px, firstRowY, pw, rowH, rowA);
+            Draw(kFontBoard, px + U(12), std::round(firstRowY + (rowH - smallPx) * 0.5f), "WAITING FOR THE RACE", grey, smallPx);
+        }
+        for (int i = 0; have && i < rows; ++i) {
+            const float ry = firstRowY + rowH * i;
+            Rect(px, ry, pw, rowH, i % 2 ? rowB : rowA);
+            if (i > 0)
+                Rect(px + U(8), ry, pw - U(16), std::fmax(1.0f, U(1)), divider);
+            char place[8];
+            snprintf(place, sizeof place, "%d.", i + 1);
+            Draw(kFontBoard, px + U(30) - Wide(kFontBoard, place, textPx), std::round(ry + rowH * 0.5f - textPx * 0.5f), place, white, textPx);
+        }
+        for (int i = 0; have && i < rows; ++i) {
+            const standings::Row& r = board.rows[static_cast<size_t>(i)];
+            const float slotAt = r.slot >= 0 && r.slot < 256 ? floatAt[r.slot] : static_cast<float>(i);
+            const float ry = std::round(firstRowY + rowH * slotAt);
+            if (r.you) {
+                Rect(px, ry, pw, rowH, yours);
+                Rect(px, ry, U(3), rowH, red);
+            }
+            const float mid = ry + rowH * 0.5f;
+            // The number on a red tag edged in white (the logo's lettering), then its bike maker's arrow.
+            const float tagX = px + U(36), tagW = U(30), tagH = U(17), edge = std::fmax(1.0f, U(1));
+            const float tagY = std::round(mid - tagH * 0.5f);
+            RoundedRect(tagX, tagY, tagW, tagH, U(2), white);
+            RoundedRect(tagX + edge, tagY + edge, tagW - 2 * edge, tagH - 2 * edge, std::fmax(0.0f, U(2) - edge), red);
+            {
+                const uint32_t c = MakerColour(r.maker);
+                const float ax = tagX + tagW + U(2), ah = U(7), aw = U(6);
+                const float uv = 4.0f / kAtlasSize;  // (the atlas's solid block)
+                const Vertex a{ ax, mid - ah, uv, uv, c }, b{ ax + aw, mid, uv, uv, c }, cc{ ax, mid + ah, uv, uv, c };
+                g_batch.insert(g_batch.end(), { a, b, cc });
+            }
+            const char* number = r.number.empty() ? "-" : r.number.c_str();
+            Draw(kFontBoard, std::round(tagX + (tagW - Wide(kFontBoard, number, numPx)) * 0.5f), std::round(mid - numPx * 0.5f), number, white, numPx);
+            char gap[24] = "";
+            if (i > 0 && r.lapsDown > 0)
+                snprintf(gap, sizeof gap, "-%d LAP%s", r.lapsDown, r.lapsDown > 1 ? "S" : "");
+            else if (i > 0)
+                snprintf(gap, sizeof gap, "-%.3f", r.gap);
+            const float gapW = Wide(kFontBoard, gap, textPx);
+            if (gap[0])
+                Draw(kFontBoard, px + pw - U(10) - gapW, std::round(mid - textPx * 0.5f), gap, white, textPx);
+            std::string name = r.name.empty() ? std::string("RIDER") : r.name;
+            for (char& c : name)
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            const float nameX = tagX + tagW + U(11), room = px + pw - U(16) - std::fmax(gapW, U(56)) - nameX;
+            if (Wide(kFontBoard, name.c_str(), textPx) > room) {
+                while (name.size() > 1 && Wide(kFontBoard, (name + "..").c_str(), textPx) > room)
+                    name.pop_back();
+                name += "..";
+            }
+            Draw(kFontBoard, nameX, std::round(mid - textPx * 0.5f), name.c_str(), white, textPx);
+        }
+    } else {
+    // The Monster Energy Supercross look: a charcoal card, Supercross blue, Monster green for you.
+    const uint32_t card = Rgba(20, 20, 22, 0.94f), stripBack = Rgba(12, 12, 14, 0.96f);
+    const uint32_t rowA = Rgba(30, 30, 33, 0.94f), rowB = Rgba(25, 25, 28, 0.94f), divider = Rgba(66, 66, 72, 0.9f);
+    const uint32_t white = Rgba(255, 255, 255, 1.0f), grey = Rgba(150, 152, 160, 1.0f);
+    const uint32_t blue = Rgba(52, 116, 196, 1.0f), blueText = Rgba(84, 146, 226, 1.0f);
+    const uint32_t green = Rgba(128, 196, 60, 1.0f), yours = Rgba(128, 196, 60, 0.26f);
+    RoundedRect(px, py, pw, ph, U(4), card);
+    // Title bar: the logo, then STANDINGS over the leader's lap.
+    const float barH = U(30);
+    float titleX = px + U(10);
+    if (g_standingsLogo.valid) {
+        const float lh = U(26), lw = std::round(lh * g_standingsLogo.w / g_standingsLogo.h);
+        const float lx = px + U(6), ly = std::round(py + (barH - lh) * 0.5f);
+        Quad(lx, ly, lx + lw, ly + lh, g_standingsLogo.u0, g_standingsLogo.v0, g_standingsLogo.u1, g_standingsLogo.v1, White(1.0f));
+        titleX = lx + lw + U(8);
+        Rect(titleX - U(5), py + U(5), std::fmax(1.0f, U(1)), barH - U(10), Rgba(90, 90, 96, 1.0f));  // (a thin line between, as theirs)
+    }
+    char lapText[24];
+    if (have && board.lap > 0 && board.laps > 0)
+        snprintf(lapText, sizeof lapText, "LAP %d/%d", board.lap, board.laps);
+    else if (have && board.lap > 0)
+        snprintf(lapText, sizeof lapText, "LAP %d", board.lap);
+    else
+        snprintf(lapText, sizeof lapText, "RACE");
+    const float titlePx = U(17), lapPx = U(13);
+    Draw(kFontBoard, titleX, py - U(1), "Standings", white, titlePx);
+    Draw(kFontBoard, titleX, py + U(14), lapText, blueText, lapPx);
+    // The columns, under a blue rule.
+    const float stripY = py + barH, stripH = U(18), smallPx = U(13);
+    Rect(px, stripY, pw, std::fmax(1.0f, U(2)), blue);
+    Rect(px, stripY + std::fmax(1.0f, U(2)), pw, stripH - std::fmax(1.0f, U(2)), stripBack);
+    const float stripText = std::round(stripY + U(1) + (stripH - smallPx) * 0.5f);
+    Draw(kFontBoard, px + U(12), stripText, "BEHIND LEADER", white, smallPx);
+    Draw(kFontBoard, px + pw - U(12) - Wide(kFontBoard, "SEC", smallPx), stripText, "SEC", white, smallPx);
+    // The rows.
+    const float rowH = U(23), textPx = U(18), numPx = U(15);
+    float y = stripY + stripH;
+    if (!have) {
+        Rect(px, y, pw, rowH, rowA);
+        Draw(kFontBoard, px + U(12), std::round(y + (rowH - smallPx) * 0.5f), "WAITING FOR THE RACE", grey, smallPx);
+    }
+    const float firstRowY = y;
+    for (int i = 0; have && i < rows; ++i) {
+        const float ry = firstRowY + rowH * i;
+        Rect(px, ry, pw, rowH, i % 2 ? rowB : rowA);
+        if (i > 0)
+            Rect(px + U(8), ry, pw - U(16), std::fmax(1.0f, U(1)), divider);
+        char place[8];
+        snprintf(place, sizeof place, "%d.", i + 1);
+        Draw(kFontBoard, px + U(30) - Wide(kFontBoard, place, textPx), std::round(ry + rowH * 0.5f - textPx * 0.5f), place, white, textPx);
+    }
+    for (int i = 0; have && i < rows; ++i) {
+        const standings::Row& r = board.rows[static_cast<size_t>(i)];
+        const float slotAt = r.slot >= 0 && r.slot < 256 ? floatAt[r.slot] : static_cast<float>(i);
+        const float ry = std::round(firstRowY + rowH * slotAt);
+        if (r.you) {
+            Rect(px, ry, pw, rowH, yours);
+            Rect(px, ry, U(3), rowH, green);
+        }
+        const float mid = ry + rowH * 0.5f;
+        // The number on a blue tag, then an arrow in its bike maker's colour.
+        const float tagX = px + U(36), tagW = U(30), tagH = U(17);
+        RoundedRect(tagX, std::round(mid - tagH * 0.5f), tagW, tagH, U(2), blue);
+        {
+            const uint32_t c = MakerColour(r.maker);
+            const float ax = tagX + tagW + U(2), ah = U(7), aw = U(6);
+            const float uv = 4.0f / kAtlasSize;  // (the atlas's solid block)
+            const Vertex a{ ax, mid - ah, uv, uv, c }, b{ ax + aw, mid, uv, uv, c }, cc{ ax, mid + ah, uv, uv, c };
+            g_batch.insert(g_batch.end(), { a, b, cc });
+        }
+        const char* number = r.number.empty() ? "-" : r.number.c_str();
+        Draw(kFontBoard, std::round(tagX + (tagW - Wide(kFontBoard, number, numPx)) * 0.5f), std::round(mid - numPx * 0.5f), number, white, numPx);
+        // The gap (right), then the name in what's left.
+        char gap[24] = "";
+        if (i > 0 && r.lapsDown > 0)
+            snprintf(gap, sizeof gap, "-%d LAP%s", r.lapsDown, r.lapsDown > 1 ? "S" : "");
+        else if (i > 0)
+            snprintf(gap, sizeof gap, "-%.3f", r.gap);
+        const float gapW = Wide(kFontBoard, gap, textPx);
+        if (gap[0])
+            Draw(kFontBoard, px + pw - U(10) - gapW, std::round(mid - textPx * 0.5f), gap, white, textPx);
+        std::string name = r.name.empty() ? std::string("RIDER") : r.name;
+        for (char& c : name)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        const float nameX = tagX + tagW + U(11), room = px + pw - U(16) - std::fmax(gapW, U(56)) - nameX;
+        if (Wide(kFontBoard, name.c_str(), textPx) > room) {
+            while (name.size() > 1 && Wide(kFontBoard, (name + "..").c_str(), textPx) > room)
+                name.pop_back();
+            name += "..";
+        }
+        Draw(kFontBoard, nameX, std::round(mid - textPx * 0.5f), name.c_str(), white, textPx);
+    }
+    }
+    if (hover && !g_boardPlace.pinned) {
+        const float t = std::fmax(1.0f, std::round(scale));
+        const uint32_t edge = Rgba(255, 255, 255, 0.45f);
+        Rect(px, py, pw, t, edge);
+        Rect(px, py + ph - t, pw, t, edge);
+        Rect(px, py, t, ph, edge);
+        Rect(px + pw - t, py, t, ph, edge);
+        const float gx = px + pw, gy = py + ph;
+        for (int i = 1; i <= 3; ++i) {
+            const float o = grip * (0.28f * i);
+            Segment(gx - o, gy - std::round(2 * t), gx - std::round(2 * t), gy - o, std::fmax(1.2f, t), Rgba(255, 255, 255, 0.5f));
+        }
+    }
+    if (hover) {
+        RoundedRect(pinX, pinY, pin, pin, std::round(0.2f * pin), Rgba(10, 12, 16, 0.72f));
+        const bool pinHot = Inside(pinX, pinY, pin, pin);
+        const uint32_t pinColor = g_boardPlace.pinned ? Rgba(255, 196, 64, 1.0f) : (pinHot ? Rgba(255, 255, 255, 1.0f) : Rgba(200, 202, 210, 1.0f));
+        PinIcon(pinX, pinY, pin, g_boardPlace.pinned, pinColor);
+    }
+    DrawBatch(width, height);
+    RestoreState(saved);
+}
+
 }  // namespace
 
 bool OverlayListeningForKey()
@@ -5353,7 +6091,12 @@ void OverlayNameTags(NameTag* tags, int count, int width, int height, float dt, 
         const NameTag& t = tags[i];
         const float k = t.height / line;
         const float padX = 0.36f * t.height, padY = 0.10f * t.height;
-        const float w = TextWidth(kFontTab, t.name, 0) * k + 2.0f * padX, h = t.height + 2.0f * padY, gap = 0.08f * h;
+        // (Its place in the race in front, on a gold block of its own.)
+        char placeText[8] = "";
+        if (t.place > 0)
+            snprintf(placeText, sizeof placeText, "%d", t.place);
+        const float placeW = placeText[0] ? std::fmax(TextWidth(kFontTab, placeText, 0) * k + 1.3f * padX, t.height + 2.0f * padY) : 0.0f;
+        const float w = placeW + TextWidth(kFontTab, t.name, 0) * k + 2.0f * padX, h = t.height + 2.0f * padY, gap = 0.08f * h;
         const float x = t.x - 0.5f * w;
         float wanted = 0;
         bool fits = false;
@@ -5383,7 +6126,15 @@ void OverlayNameTags(NameTag* tags, int count, int width, int height, float dt, 
         const TagVertex a{ x, y, t.z, u, u, plate }, b{ x + w, y, t.z, u, u, plate };
         const TagVertex c{ x + w, y + h, t.z, u, u, plate }, d{ x, y + h, t.z, u, u, plate };
         g_tagBatch.insert(g_tagBatch.end(), { a, b, c, a, c, d });
-        TagText(t.name, x + padX, y + padY, t.z, k, Rgba(255, 255, 255, 0.94f * t.alpha));
+        if (placeText[0]) {
+            const uint32_t gold = Rgba(255, 196, 64, 0.92f * t.alpha);
+            const TagVertex pa{ x, y, t.z, u, u, gold }, pb{ x + placeW, y, t.z, u, u, gold };
+            const TagVertex pc{ x + placeW, y + h, t.z, u, u, gold }, pd{ x, y + h, t.z, u, u, gold };
+            g_tagBatch.insert(g_tagBatch.end(), { pa, pb, pc, pa, pc, pd });
+            TagText(placeText, std::round(x + 0.5f * (placeW - TextWidth(kFontTab, placeText, 0) * k)), y + padY, t.z, k,
+                    Rgba(20, 20, 24, 0.96f * t.alpha));
+        }
+        TagText(t.name, x + placeW + padX, y + padY, t.z, k, Rgba(255, 255, 255, 0.94f * t.alpha));
     }
     if (!g_tagBatch.empty()) {
         if (!depthFunc)
@@ -5585,6 +6336,7 @@ void OverlayFrame(HDC dc)
         if (!((menuKey && focus) || testOpen || g_openNotes)) {
             DabIndicatorFrame(window);
             LapTimerFrame(window, now);
+            StandingsFrame(window, now);
             StartupHintFrame(window, now);  // (which key opens the menu, for a few seconds after the start)
             return;
         }

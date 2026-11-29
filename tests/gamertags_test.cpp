@@ -31,6 +31,7 @@ void Log(const char* format, ...)
 namespace paths {
 const wchar_t* PersonalFolder() { return L""; }
 const wchar_t* DataFolder() { return L""; }
+const wchar_t* GameFolder() { return L""; }  // (tilled dirt, linked in through the recording's paths: no tracks here)
 }  // namespace paths
 }  // namespace mxcam
 using namespace mxcam;
@@ -203,6 +204,24 @@ int main(int argc, char** argv)
             skinIds.push_back(skinKind == 0 ? 5u : skinKind == 2 && who % 2 ? 7u : 100u + static_cast<unsigned>(who));
             if (who == own)
                 ownAt = static_cast<int>(i);
+        }
+        // (TAGS_MISFLAG: for 3 s in every 10, the rider nearest yours is taken for yours, as the game's
+        // drawing can have it for a moment - a rider a metre or two away.)
+        static const bool misflag = getenv("TAGS_MISFLAG") != nullptr;
+        if (misflag && ownAt >= 0 && std::fmod(clock, 10.0) < 3.0) {
+            int nearest = -1;
+            double best = 1e18;
+            for (size_t i = 0; i < drawn.size(); ++i) {
+                if (static_cast<int>(i) == ownAt)
+                    continue;
+                const double d = std::hypot(drawn[i].p[0] - drawn[ownAt].p[0], drawn[i].p[2] - drawn[ownAt].p[2]);
+                if (d < best) {
+                    best = d;
+                    nearest = static_cast<int>(i);
+                }
+            }
+            if (nearest >= 0)
+                ownAt = nearest;
         }
         const auto t0 = std::chrono::steady_clock::now();
         gamertags::Frame(now, true, reinterpret_cast<const float(*)[3]>(points.data()), skinIds.data(), static_cast<int>(points.size()), ownAt);

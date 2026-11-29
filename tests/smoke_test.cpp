@@ -24,6 +24,28 @@
 
 namespace {
 
+// Where a test window opens: the top-left of a monitor other than the main one (the user works on the
+// main one), else the main one's corner.
+POINT TestWindowCorner()
+{
+    POINT at{ 0, 0 };
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+            MONITORINFO info{};
+            info.cbSize = sizeof info;
+            if (GetMonitorInfoA(monitor, &info) && !(info.dwFlags & MONITORINFOF_PRIMARY)) {
+                POINT* p = reinterpret_cast<POINT*>(data);
+                p->x = info.rcWork.left;
+                p->y = info.rcWork.top;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&at));
+    return at;
+}
+
 #define GL_FUNCTIONS(X) \
     X(glMatrixMode) X(glLoadIdentity) X(glLoadMatrixf) X(glMultMatrixf) X(glGetFloatv) \
     X(glFrustum) X(glOrtho) X(glPushMatrix) X(glPopMatrix) X(wglCreateContext)         \
@@ -207,7 +229,8 @@ int main(int argc, char** argv)
     RegisterClassA(&wc);
     RECT frame = { 0, 0, 1600, 900 };
     AdjustWindowRect(&frame, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND window = CreateWindowA(wc.lpszClassName, "MXCam smoke test", WS_OVERLAPPEDWINDOW, 0, 0, frame.right - frame.left,
+    const POINT corner = TestWindowCorner();  // (on the second monitor, when there is one)
+    HWND window = CreateWindowA(wc.lpszClassName, "MXCam smoke test", WS_OVERLAPPEDWINDOW, corner.x, corner.y, frame.right - frame.left,
                                 frame.bottom - frame.top, nullptr, nullptr, wc.hInstance, nullptr);
     ShowWindow(window, SW_SHOWNOACTIVATE);
     g_dc = GetDC(window);

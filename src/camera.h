@@ -37,6 +37,10 @@ struct Telemetry {
     double leanAlong         = 0;      // lean limiter: the game camera along the bike from its usual place (units, + = forward)
     double leanPitchDeg      = 0;      // ...and pitched on the bike from its usual angle (+ = up)
     double leanShift         = 0;      // ...how far the eye was moved back along the bike for it (units)
+    double keepTiltDeg       = 0;      // keep bike in view: the head tilted down for it (+ = down)
+    double keepTurnDeg       = 0;      // ...and turned toward it (+ = right)
+    double keepBelowDeg      = 0;      // ...the fender's tip below the view's middle before that (deg; 0 unknown)
+    double keepEdgeDeg       = 0;      // ...the bottom edge kept to, below the middle (deg)
     double neckOffset        = 0;  // spring displacement along WorldUp (negative = compressed)
     double verticalOffset    = 0;  // total eye height change (smoothing + neck)
     // Attitudes in degrees: yaw (heading about WorldUp), pitch, roll.

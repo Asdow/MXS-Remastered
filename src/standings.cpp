@@ -1,0 +1,468 @@
+// standings.cpp
+//   See standings.h. A rider's progress is how many checkpoints it has crossed in the race's order: the
+//   first lap's (from the start gate), then a later lap's again and again. Only the next three in that
+//   order are looked for (one or two missed - a rider off the track for a moment - are let go, as passed
+//   when the one after them is). Crossing a gate: the step from one state to the next crosses its line
+//   the way through it, within its width and 10 units (the lap timer's own test, laptimer.cpp Crossing).
+//   Every rider's states are kept, a tenth of a second apart, the whole race: from before the track's
+//   gates are known (the lap timer tells the track a few checkpoints in), and after - when another track
+//   is told (the lap timer had guessed wrong: a stadium's tracks share a start gate) the race is counted
+//   over from its start, not from then (counted from then, everyone's laps were lost: one or two names
+//   showed, in the wrong order).
+#include "standings.h"
+
+#include <algorithm>
+#include <cctype>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+
+namespace mxcam {
+namespace standings {
+namespace {
+
+struct Gate {
+    double cx = 0, cz = 0, dx = 0, dz = 0;
+};
+
+struct Rider {
+    bool                have = false;
+    float               x = 0, z = 0;
+    double              t = 0;
+    double              keptAt = -1e9;  // (the last state kept, for a recount)
+    std::vector<double> times;          // when each checkpoint in the race's order was passed (times.size(): progress)
+};
+
+constexpr size_t kMaxKept = 600000;  // states kept (~14 MB at most: 20 riders for 50 minutes)
+
+struct Data {
+    std::mutex               lock;
+    std::atomic<bool>        want{ false };
+    unsigned                 serial = 0;
+    bool                     race = false;
+    std::vector<std::string> numbers, names;
+    std::vector<int>         makers;
+    int                      own = -1, laps = 0;
+    unsigned                 courseId = 0;
+    std::vector<Gate>        gates;
+    std::vector<int>         first, lap;  // (lap: a later lap's checkpoints after the finish line)
+    std::vector<Rider>       riders;
+    std::vector<Sample>      kept;        // the race's states so far, a tenth of a second apart (a recount)
+    Board                    board;
+    std::vector<int>         places;      // by slot: its place (1 the leader), 0 none
+    std::atomic<bool>        haveBoard{ false };
+    unsigned                 version = 1;
+    bool                     recount = false;  // another track told: counted over (on the recording's thread)
+};
+// (Never freed: the recording's thread may still be going as the game closes.)
+Data& D()
+{
+    static Data* d = new Data;
+    return *d;
+}
+
+double Crossing(double ax, double az, double bx, double bz, const Gate& g)
+{
+    const double rx = bx - ax, rz = bz - az;
+    const double lr = std::sqrt(rx * rx + rz * rz), lg = std::sqrt(g.dx * g.dx + g.dz * g.dz);
+    if (lr <= 0 || lg <= 0 || rx * g.dx + rz * g.dz < -0.5 * lr * lg)
+        return -1;
+    const double da = ((ax - g.cx) * g.dx + (az - g.cz) * g.dz) / lg;
+    const double db = ((bx - g.cx) * g.dx + (bz - g.cz) * g.dz) / lg;
+    if ((da < 0) == (db < 0))
+        return -1;
+    const double s = da / (da - db);
+    const double cx = ax + rx * s - g.cx, cz = az + rz * s - g.cz;
+    if (std::fabs((cx * -g.dz + cz * g.dx) / lg) > lg + 10.0)
+        return -1;
+    return std::max(s, 1e-9);
+}
+
+// The gate at a place in the race's order (-1: none).
+int GateAt(const Data& d, size_t place)
+{
+    const size_t f = d.first.size(), l = d.lap.size();
+    if (place < f)
+        return d.first[place];
+    if (l == 0)
+        return -1;
+    return d.lap[(place - f) % l];
+}
+
+void Step(Data& d, Rider& r, float x, float z, double t)
+{
+    if (!r.have) {
+        r.have = true;
+        r.x = x;
+        r.z = z;
+        r.t = t;
+        return;
+    }
+    const double dx = x - r.x, dz = z - r.z, dt = t - r.t;
+    // (A jump - a reset after a crash, a respawn - crosses nothing on the way: 40 units, and 100 a second.)
+    const bool jump = dx * dx + dz * dz > (40.0 + 100.0 * std::max(dt, 0.0)) * (40.0 + 100.0 * std::max(dt, 0.0));
+    if (!jump && !d.gates.empty()) {
+        for (int k = 0; k < 3; ++k) {
+            const int g = GateAt(d, r.times.size() + static_cast<size_t>(k));
+            if (g < 0 || static_cast<size_t>(g) >= d.gates.size())
+                break;
+            const double s = Crossing(r.x, r.z, x, z, d.gates[static_cast<size_t>(g)]);
+            if (s < 0)
+                continue;
+            const double at = r.t + s * dt;
+            for (int j = 0; j <= k; ++j)
+                r.times.push_back(at);
+            break;
+        }
+    }
+    r.x = x;
+    r.z = z;
+    r.t = t;
+}
+
+void MakeBoard(Data& d)
+{
+    std::vector<int> order;
+    for (size_t i = 0; i < d.riders.size(); ++i)
+        if (!d.riders[i].times.empty())
+            order.push_back(static_cast<int>(i));
+    Board b;
+    b.laps = d.laps;
+    d.places.assign(d.riders.size(), 0);
+    if (!order.empty()) {
+        std::sort(order.begin(), order.end(), [&](int a, int c) {
+            const Rider& ra = d.riders[static_cast<size_t>(a)];
+            const Rider& rc = d.riders[static_cast<size_t>(c)];
+            if (ra.times.size() != rc.times.size())
+                return ra.times.size() > rc.times.size();
+            return ra.times.back() < rc.times.back();
+        });
+        for (size_t k = 0; k < order.size(); ++k)
+            d.places[static_cast<size_t>(order[k])] = static_cast<int>(k) + 1;
+        const Rider& leader = d.riders[static_cast<size_t>(order[0])];
+        const size_t f = d.first.size(), l = d.lap.size();
+        const size_t lp = leader.times.size();
+        b.lap = lp < f || l == 0 ? 1 : 2 + static_cast<int>((lp - f) / l);
+        if (b.laps > 0)
+            b.lap = std::min(b.lap, b.laps);
+        for (size_t k = 0; k < order.size() && k < 10; ++k) {
+            const int slot = order[k];
+            const Rider& r = d.riders[static_cast<size_t>(slot)];
+            Row row;
+            row.number = static_cast<size_t>(slot) < d.numbers.size() ? d.numbers[static_cast<size_t>(slot)] : std::string();
+            row.name = static_cast<size_t>(slot) < d.names.size() ? d.names[static_cast<size_t>(slot)] : std::string();
+            row.you = slot == d.own;
+            row.slot = slot;
+            row.maker = static_cast<size_t>(slot) < d.makers.size() ? d.makers[static_cast<size_t>(slot)] : 0;
+            const size_t p = r.times.size();
+            row.gap = std::max(0.0, r.times[p - 1] - leader.times[p - 1]);
+            if (l > 0 && lp >= p + l)
+                row.lapsDown = static_cast<int>((lp - p) / l);
+            b.rows.push_back(row);
+        }
+    }
+    d.board = b;
+    d.haveBoard = !b.rows.empty();
+    ++d.version;
+}
+
+void Recount(Data& d)
+{
+    d.recount = false;
+    for (Rider& r : d.riders) {
+        r.have = false;
+        r.times.clear();
+    }
+    for (const Sample& s : d.kept)
+        if (s.slot >= 0 && static_cast<size_t>(s.slot) < d.riders.size())
+            Step(d, d.riders[static_cast<size_t>(s.slot)], s.x, s.z, s.t);
+}
+
+}  // namespace
+
+void Want(bool on) { D().want = on; }
+bool Wanted() { return D().want; }
+
+namespace {
+// The maker a name says, and where in it (npos: none). Long names anywhere in it ("DrDewRacingKTM"); the
+// short ones and nicknames only as words of their own ("tm" is in a lot of words). Beta not as in "beta
+// version"/"beta test"; TM only as "TM Racing", "TM Moto" or a model ("TM 250", "tm450") - not "TM
+// Designs". With two named, the first.
+Maker NamedIn(const std::string& text, size_t& at)
+{
+    struct Name { const char* word; Maker maker; bool whole; };
+    static const Name kNames[] = {
+        { "ktm", kKtm, false },           { "honda", kHonda, false },        { "yamaha", kYamaha, false },
+        { "kawasaki", kKawasaki, false }, { "suzuki", kSuzuki, false },      { "husqvarna", kHusqvarna, false },
+        { "husky", kHusqvarna, true },    { "husq", kHusqvarna, false },     { "gasgas", kGasGas, false },
+        { "gas gas", kGasGas, false },    { "sherco", kSherco, false },      { "triumph", kTriumph, false },
+        { "ducati", kDucati, false },     { "dewcati", kDucati, false },     { "kawi", kKawasaki, true },
+        { "yammie", kYamaha, true },      { "zook", kSuzuki, true },         { "tm racing", kTm, false },
+        { "tm moto", kTm, false },        { "tm", kTm, true },               { "beta", kBeta, true },
+    };
+    const auto Letter = [&](size_t i) { return i < text.size() && std::isalnum(static_cast<unsigned char>(text[i])); };
+    const auto Then = [&](size_t i, const char* word) { return text.compare(i, std::strlen(word), word) == 0; };
+    Maker best = kMakerUnknown;
+    at = std::string::npos;
+    for (const Name& n : kNames) {
+        const size_t len = std::strlen(n.word);
+        for (size_t p = text.find(n.word); p != std::string::npos && p < at; p = text.find(n.word, p + 1)) {
+            const bool model = n.maker == kTm && n.whole;  // ("tm" alone: a model's number after it)
+            const size_t after = p + len + (Then(p + len, " ") ? 1 : 0);
+            if (model ? (p > 0 && Letter(p - 1)) || !(after < text.size() && std::isdigit(static_cast<unsigned char>(text[after])))
+                      : n.whole && ((p > 0 && Letter(p - 1)) || Letter(p + len)))
+                continue;
+            if (n.maker == kBeta && (Then(p + len, " version") || Then(p + len, " test") || Then(p + len, " build") ||
+                                     Then(p + len, " release")))
+                continue;
+            at = p;
+            best = n.maker;
+            break;
+        }
+    }
+    // The models' own names, as words of their own ("2026 GPF YZ250F", "KX450 replica", "Platinum SX-F"):
+    // the ones only a bike can be anywhere - yz, crf, kx, rmz, sxf, exc - and the short ones that are also
+    // other things (CR: Covenant Racing; FC, MC, TC, TE, EX, RM) only with an engine size on them ("cr250",
+    // "FC 450"). Never "SX" alone: that's supercross.
+    const auto Size = [](const std::string& digits) {
+        static const char* kSizes[] = { "50", "65", "85", "105", "112", "125", "144", "150", "200", "250", "300",
+                                        "350", "390", "400", "450", "500", "501", "505" };
+        for (const char* k : kSizes)
+            if (digits == k)
+                return true;
+        return false;
+    };
+    // (Each word: its letters and digits; the next word, for "CR 250" and "SX-F".)
+    std::vector<std::pair<size_t, std::string>> words;
+    for (size_t i = 0; i < text.size();) {
+        if (!std::isalnum(static_cast<unsigned char>(text[i]))) {
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < text.size() && std::isalnum(static_cast<unsigned char>(text[j])))
+            ++j;
+        words.push_back({ i, text.substr(i, j - i) });
+        i = j;
+    }
+    for (size_t w = 0; w < words.size() && words[w].first < at; ++w) {
+        std::string word = words[w].second;
+        const std::string next = w + 1 < words.size() ? words[w + 1].second : std::string();
+        const size_t lead = word.find_first_not_of("0123456789");
+        if (lead == std::string::npos)
+            continue;
+        const bool sizedBefore = lead > 0 && Size(word.substr(0, lead));  // ("250sxf", "450exc")
+        word.erase(0, lead);
+        const size_t letters = word.find_first_of("0123456789");
+        const std::string code = word.substr(0, letters);
+        std::string digits = letters == std::string::npos ? std::string() : word.substr(letters);
+        while (!digits.empty() && !std::isdigit(static_cast<unsigned char>(digits.back())))
+            digits.pop_back();  // ("yz450f", "kx250f": the size, then a letter)
+        const std::string nextSize = next.substr(0, next.find_first_not_of("0123456789"));  // ("MC 250F")
+        const bool sized = sizedBefore || Size(digits) || (letters == std::string::npos && Size(nextSize));
+        Maker m = kMakerUnknown;
+        if (code == "yz" || code == "yzf" || code == "yzfx" || code == "yzx")
+            m = kYamaha;
+        else if (code == "crf" || code == "crfx" || (code == "cr" && sized))
+            m = kHonda;
+        else if (code == "kx" || code == "kxf")
+            m = kKawasaki;
+        else if (code == "rmz" || code == "rmx" || (code == "rm" && (sized || next == "z")))
+            m = kSuzuki;
+        else if (code == "sxf" || (code == "sx" && next == "f") || code == "exc" || code == "excf" || (code == "sx" && sizedBefore))
+            m = kKtm;
+        else if ((code == "fc" || code == "tc" || code == "te" || code == "fe" || code == "fx") && sized)
+            m = kHusqvarna;
+        else if ((code == "mc" || code == "ex" || code == "mcf") && sized)
+            m = kGasGas;
+        if (m) {
+            at = words[w].first;
+            best = m;
+            break;
+        }
+    }
+    return best;
+}
+}  // namespace
+
+Maker MakerOf(const std::string& bike)
+{
+    std::string line = bike;
+    for (char& c : line)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    // The line: the model, then the skins - gear, bike, wheels, helmet ("@folder/file.png" each, empty
+    // for the stock one).
+    std::vector<std::string> fields;
+    for (size_t from = 0;;) {
+        const size_t bar = line.find('|', from);
+        fields.push_back(line.substr(from, bar == std::string::npos ? std::string::npos : bar - from));
+        if (bar == std::string::npos)
+            break;
+        from = bar + 1;
+    }
+    const std::string& model = fields[0];
+    size_t at;
+    // 1. The bike skin's name (only that one: a "Honda" wheel set or a team's gear says nothing of the
+    // bike): its file's name first (what the skin is), then its folder's (a pack's name can be anyone's).
+    for (size_t i = 1; i < fields.size(); ++i) {
+        const std::string& f = fields[i];
+        const size_t slash = f.rfind('/');
+        std::string file = slash == std::string::npos ? f : f.substr(slash + 1);
+        const std::string folder = slash == std::string::npos ? std::string() : f.substr(0, slash);
+        if (!file.empty() && file[0] == '@')
+            file.erase(0, 1);
+        if (file.empty() || file.compare(0, 10, "rider_body") == 0 || file.compare(0, 10, "rider_head") == 0 ||
+            file.compare(0, 6, "wheels") == 0)
+            continue;
+        // (The file's name starts with the model's own: "250sxfv2016-..." - that's no maker's name.)
+        const size_t dash = file.find('-');
+        const std::string named = dash == std::string::npos ? file : file.substr(dash + 1);
+        if (const Maker m = NamedIn(named, at))
+            return m;
+        if (const Maker m = NamedIn(folder, at))
+            return m;
+        break;
+    }
+    // 2. The model: a maker's name in it, then the models' own names (crf250, yz450f, kx250f, rmz450,
+    // fc250, mc450f, 250sxf, 125sx, 300exc...).
+    if (const Maker m = NamedIn(model, at))
+        return m;
+    const auto Starts = [](const std::string& text, const char* word) { return text.compare(0, std::strlen(word), word) == 0; };
+    const auto Has = [](const std::string& text, const char* word) { return text.find(word) != std::string::npos; };
+    const size_t from = model.find_first_not_of(" 0123456789");
+    const std::string m = from == std::string::npos ? model : model.substr(from);
+    if (Starts(m, "cr")) return kHonda;
+    if (Starts(m, "yz")) return kYamaha;
+    if (Starts(m, "kx")) return kKawasaki;
+    if (Starts(m, "rm")) return kSuzuki;
+    if (Starts(m, "fc") || Starts(m, "tc") || Starts(m, "fx") || Starts(m, "te")) return kHusqvarna;
+    if (Starts(m, "mc") || Starts(m, "ex ")) return kGasGas;
+    if (Starts(m, "tm")) return kTm;
+    if (Starts(m, "sx") || Starts(m, "exc") || Has(model, "sxf") || Has(model, "sx-f")) return kKtm;
+    return kMakerUnknown;
+}
+
+void NewRace(unsigned serial, const std::vector<std::string>& numbers, const std::vector<std::string>& names,
+             const std::vector<std::string>& bikes, int own, int laps)
+{
+    Data& d = D();
+    const std::lock_guard<std::mutex> hold(d.lock);
+    d.makers.clear();
+    for (const std::string& b : bikes)
+        d.makers.push_back(MakerOf(b));
+    d.serial = serial;
+    d.race = true;
+    d.numbers = numbers;
+    d.names = names;
+    d.own = own;
+    d.laps = laps;
+    d.riders.assign(names.size(), Rider{});
+    d.kept.clear();
+    d.recount = false;
+    MakeBoard(d);
+}
+
+void Feed(unsigned serial, const std::vector<Sample>& samples)
+{
+    Data& d = D();
+    const std::lock_guard<std::mutex> hold(d.lock);
+    if (!d.race || serial != d.serial)
+        return;
+    const bool recounted = d.recount;
+    if (recounted)
+        Recount(d);
+    const bool known = !d.gates.empty();
+    for (const Sample& s : samples) {
+        if (s.slot < 0 || static_cast<size_t>(s.slot) >= d.riders.size())
+            continue;
+        Rider& r = d.riders[static_cast<size_t>(s.slot)];
+        if (s.t - r.keptAt >= 0.1 && d.kept.size() < kMaxKept) {
+            r.keptAt = s.t;
+            d.kept.push_back(s);
+        }
+        if (known)
+            Step(d, r, s.x, s.z, s.t);
+    }
+    if (known && (!samples.empty() || recounted))
+        MakeBoard(d);
+}
+
+void SetCourse(unsigned id, const std::vector<double>& gates, const std::vector<int>& first, const std::vector<int>& normal)
+{
+    Data& d = D();
+    const std::lock_guard<std::mutex> hold(d.lock);
+    if (id == 0 || id == d.courseId)
+        return;
+    d.courseId = id;
+    d.gates.clear();
+    for (size_t i = 0; i + 3 < gates.size(); i += 4)
+        d.gates.push_back(Gate{ gates[i], gates[i + 1], gates[i + 2], gates[i + 3] });
+    d.first = first;
+    // (A later lap starts at the finish line: when its list starts with it - where the first lap ends -
+    // that one is already counted.)
+    d.lap = normal;
+    if (!d.lap.empty() && !d.first.empty() && d.lap.front() == d.first.back())
+        d.lap.erase(d.lap.begin());
+    // Counted over from the race's start - what was kept (kept on: another track told later counts it
+    // all over again), then on as it comes - on the recording's thread, with its next states (Feed): a
+    // long race is a lot of states, not for the game's thread.
+    d.recount = true;
+}
+
+
+bool Places(std::vector<int>& out, unsigned& version)
+{
+    Data& d = D();
+    // (The game's thread: never kept waiting - busy counting, the copy it has is shown a frame longer.)
+    std::unique_lock<std::mutex> hold(d.lock, std::try_to_lock);
+    if (!hold.owns_lock())
+        return d.haveBoard.load();
+    if (!d.haveBoard)
+        return false;
+    if (version != d.version) {
+        out = d.places;
+        version = d.version;
+    }
+    return true;
+}
+
+bool Current(Board& out, unsigned& version)
+{
+    Data& d = D();
+    std::unique_lock<std::mutex> hold(d.lock, std::try_to_lock);
+    if (!hold.owns_lock())
+        return d.haveBoard.load() && version != 0;
+    if (!d.haveBoard)
+        return false;
+    if (version != d.version) {
+        out = d.board;
+        version = d.version;
+    }
+    return true;
+}
+
+void TestReset()
+{
+    Data& d = D();
+    const std::lock_guard<std::mutex> hold(d.lock);
+    d.serial = 0;
+    d.race = false;
+    d.numbers.clear();
+    d.names.clear();
+    d.own = -1;
+    d.laps = 0;
+    d.courseId = 0;
+    d.gates.clear();
+    d.first.clear();
+    d.lap.clear();
+    d.riders.clear();
+    d.kept.clear();
+    d.board = Board{};
+    d.places.clear();
+    d.haveBoard = false;
+    ++d.version;
+}
+
+}  // namespace standings
+}  // namespace mxcam

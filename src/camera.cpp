@@ -36,6 +36,7 @@
 #include "log.h"
 #include "mathlib.h"
 #include "motion.h"
+#include "postfx.h"
 
 namespace mxcam {
 namespace camera {
@@ -296,6 +297,14 @@ struct State {
     double neckVelocity = 0;
     double nod          = 0;      // the head's nod from the neck (rad, eased: kNodOmega)
     double nodRate      = 0;
+    double keepPitch    = 0;      // keep bike in view: the head's tilt down (rad, eased) and turn (rad, + = right)
+    double keepPitchRate = 0;
+    double keepYaw      = 0;
+    double keepYawRate  = 0;
+    double keepFade     = 0;      // ...0..1 how much it acts: on the bike, the bike upright enough (eased)
+    double keepAir      = 0;      // ...0..1 in the air (eased quicker than airborne: soon after the lip)
+    double keepTiltGoal = 0, keepTurnGoal = 0;          // ...last frame's targets (rad)
+    double keepTiltGoalRate = 0, keepTurnGoalRate = 0;  // ...how fast they grow (rad/s, eased)
     // Lean limiter: where the game camera sits along the bike and how it's pitched on it, usually
     // (averaged over a few seconds on the ground): leaning moves it from there.
     bool   leanHave     = false;
@@ -1077,6 +1086,142 @@ bool Orient(Model& m, const double view[16], double dt, bool commit, Frame& f)
         }
         const Vec3 pitchAxis = Rotate(rot, { 1, 0, 0 });
         rot = AxisAngle(pitchAxis, s.nod) * rot;
+    }
+
+    // Keep the bike in view (Config::keepFrontInView): the tip of your bike's front fender kept on screen.
+    // Where this view would leave it past the kept edge (landing nose down, a steep face, the head swung up,
+    // a whip under whip lock) the head tilts / turns toward it, by as much as it is past, the start rounded
+    // off. The slider: up to 50% how much of that (the edge 80% of the way from the middle); past 50%, all
+    // of it with the edge drawn in - in the air to half way at 100%, the whole front end in the picture
+    // through a jump or a whip; on the ground only to 70% (riding isn't tilted all the time). Followed on a spring that is soft while the tip is well in view and stiffens as it
+    // nears the edge - never a step.
+    // Where the tip is: from the bike as the tracker last saw it in the game camera's own space - the bike
+    // and the camera of one frame, so the game's physics steps (one frame two, the next none) don't make it
+    // flicker - turned by the game camera's axes now (the camera rides on your head: the bike moves against
+    // it only as you ride). The sky's preview of this frame has all of that too: it turns exactly with the
+    // world. Faded out in a crash (your eyes off their place on the bike, the bike past 75 deg over) and
+    // while the look keys turn the head.
+    {
+        const double slider = Clamp(cfg.keepFrontInView, 0.0, 1.0);
+        const double k = Clamp(2.0 * slider, 0.0, 1.0), more = Clamp(2.0 * slider - 1.0, 0.0, 1.0);
+        double cotY = 0, cotX = 0;
+        const bool on = k > 0.0 && haveBike && pose.tracked && std::fabs(s.headTurn) < 0.35 &&
+                        postfx::CameraFieldOfView(cotY, cotX);
+        const Quat before = rot;
+        // (Of the way from the middle to the edges; keepAir is last frame's, as the sky's preview has it.)
+        const double kEdge = 0.8 - more * (0.1 + 0.25 * Clamp(s.keepAir, 0.0, 1.0));
+        constexpr double kMaxTilt = 70.0 * kDegToRad, kMaxTurn = 90.0 * kDegToRad;
+        Vec3 d;  // the eyes to the tip (world)
+        double fadeTo = 0.0;
+        bool use = false;
+        double tip[3], eyes[3];
+        if (on && scale > 1e-9) {
+            postfx::BikeFrontOnBike(tip, eyes);
+            const double* M = pose.cameraSpace;  // (column-major: the bike model -> the game camera's space)
+            const auto InCamera = [&](const double p[3]) {
+                return Vec3{ M[0] * p[0] + M[4] * p[1] + M[8] * p[2] + M[12], M[1] * p[0] + M[5] * p[1] + M[9] * p[2] + M[13],
+                             M[2] * p[0] + M[6] * p[1] + M[10] * p[2] + M[14] } / scale;
+            };
+            const Vec3 tipCam = InCamera(tip);
+            // (Our own move of the eye, in the game camera's axes.)
+            const Vec3 moved = f.offsetFwd * f.forwardOffset + f.offsetUp * f.heightOffset + f.leanShift;
+            const Vec3 c = tipCam - Vec3{ Dot(moved, right), Dot(moved, up), Dot(moved, back) };
+            d = right * c.x + up * c.y + back * c.z;
+            const double u = postfx::GameUnitsPerMetre();
+            use = Length(d) > 0.2 * u;
+            // (On the bike: the game camera within ~half a metre of where the eyes sit on it - the head moves
+            // that much standing, sitting, leaning; a rider thrown off is further. Upright enough: a whip lays
+            // it over 60-70 deg, a crash further.)
+            double inverse[16];
+            if (use && AffineInverse(M, inverse)) {
+                const Vec3 camOnBike{ inverse[12], inverse[13], inverse[14] };
+                const double off = Length(camOnBike - Vec3{ eyes[0], eyes[1], eyes[2] }) / u;
+                // (Over: laid on its side past ~70 deg, or upside down - not nose down: a landing points it
+                // steeply at the ground, which is just when it is needed most.)
+                const Vec3 bu{ pose.worldUp[0], pose.worldUp[1], pose.worldUp[2] };
+                const Vec3 bfw{ pose.worldForward[0], pose.worldForward[1], pose.worldForward[2] };
+                const double sideways = std::fabs(Dot(Cross(bfw, bu), worldUp));
+                fadeTo = (1.0 - SmoothStep(0.45, 0.8, off)) * (1.0 - SmoothStep(0.94, 0.985, sideways)) *
+                         SmoothStep(-0.35, -0.1, Dot(bu, worldUp));
+            }
+        }
+        // Where the tip is in a view: below the middle and to the right of it (rad; false behind the eye).
+        const auto Where = [&](const Quat& q, double& below, double& aside) {
+            const double ahead = -Dot(d, Rotate(q, { 0, 0, 1 }));
+            if (ahead <= 1e-3)
+                return false;
+            below = std::atan2(-Dot(d, Rotate(q, { 0, 1, 0 })), ahead);
+            aside = std::atan2(Dot(d, Rotate(q, { 1, 0, 0 })), ahead);
+            return true;
+        };
+        // How far past the edge, signed; the first 5 deg of it rounded (no kink as it starts).
+        const auto Past = [](double angle, double edge) {
+            constexpr double w = 5.0 * kDegToRad;
+            const double e = std::fabs(angle) - edge;
+            const double p = e <= 0.0 ? 0.0 : e < w ? e * e / (2.0 * w) : e - 0.5 * w;
+            return angle < 0 ? -p : p;
+        };
+        const auto Turned = [&](double pitch, double yaw) {
+            Quat q = before;
+            if (yaw != 0.0)
+                q = AxisAngle(worldUp, -yaw) * q;
+            if (pitch != 0.0)
+                q = AxisAngle(Rotate(q, { 1, 0, 0 }), -pitch) * q;
+            return q;
+        };
+        double tiltTarget = 0.0, turnTarget = 0.0, below = 0, aside = 0;
+        if (use && Where(before, below, aside)) {
+            tel.keepBelowDeg = below * kRadToDeg;
+            tel.keepEdgeDeg = std::atan(kEdge / cotY) * kRadToDeg;
+            const double w = k * s.keepFade;
+            tiltTarget = Clamp(Past(below, std::atan(kEdge / cotY)) * w, -kMaxTilt, kMaxTilt);
+            turnTarget = Clamp(Past(aside, std::atan(kEdge / cotX)) * w, -kMaxTurn, kMaxTurn);
+        }
+        const double tiltGoal = tiltTarget, turnGoal = turnTarget;
+        double pitch = s.keepPitch, yaw = s.keepYaw, pitchRate = s.keepPitchRate, yawRate = s.keepYawRate;
+        double tiltGoalRate = 0, turnGoalRate = 0;
+        if (snap || dt <= 0) {
+            pitch = tiltTarget;
+            yaw = turnTarget;
+            pitchRate = yawRate = 0;
+        } else {
+            // (While a target grows - the tip heading out - aimed a little ahead of it by how fast it grows
+            // (eased), so the spring starts sooner; nothing added as it comes back in.)
+            const double a = LowPassAlpha(25.0, dt);
+            tiltGoalRate = s.keepTiltGoalRate + ((tiltTarget - s.keepTiltGoal) / dt - s.keepTiltGoalRate) * a;
+            turnGoalRate = s.keepTurnGoalRate + ((turnTarget - s.keepTurnGoal) / dt - s.keepTurnGoalRate) * a;
+            const auto Ahead = [&](double target, double rate) {
+                return target * rate > 0.0 ? target + rate * 0.03 : target;
+            };
+            tiltTarget = Ahead(tiltTarget, tiltGoalRate);
+            turnTarget = Ahead(turnTarget, turnGoalRate);
+            // (Its quickness from how near the edge the tip is in the view as it is turned now: a soft 4/s
+            // drift well inside, up to 30/s at the edge and past it.)
+            double omega = 4.0, bb, aa;
+            if (use && Where(Turned(pitch, yaw), bb, aa)) {
+                const double reach = std::fmax(std::fabs(std::tan(bb)) * cotY, std::fabs(std::tan(aa)) * cotX);
+                omega += 26.0 * SmoothStep(kEdge - 0.2, kEdge + 0.2, reach);
+            }
+            CriticalSpring(pitch, pitchRate, tiltTarget, omega, dt);
+            CriticalSpring(yaw, yawRate, turnTarget, omega, dt);
+        }
+        if (commit) {
+            s.keepPitch = pitch;
+            s.keepYaw = yaw;
+            s.keepPitchRate = pitchRate;
+            s.keepYawRate = yawRate;
+            s.keepTiltGoal = tiltGoal;
+            s.keepTurnGoal = turnGoal;
+            s.keepTiltGoalRate = tiltGoalRate;
+            s.keepTurnGoalRate = turnGoalRate;
+            const double airTo = s.inAir ? 1.0 : 0.0;
+            s.keepAir = snap || dt <= 0 ? airTo : s.keepAir + (airTo - s.keepAir) * LowPassAlpha(airTo > s.keepAir ? 6.0 : 3.0, dt);
+            s.keepFade = snap || dt <= 0 ? fadeTo : s.keepFade + (fadeTo - s.keepFade) * LowPassAlpha(fadeTo < s.keepFade ? 8.0 : 4.0, dt);
+        }
+        tel.keepTiltDeg = pitch * kRadToDeg;
+        tel.keepTurnDeg = yaw * kRadToDeg;
+        if (pitch != 0.0 || yaw != 0.0)
+            rot = Turned(pitch, yaw);
     }
 
     f.rot      = Normalize(rot);

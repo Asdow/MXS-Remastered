@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -266,11 +267,26 @@ bool                    g_taken = false;
 std::vector<Track>      g_tracks;           // the render thread's own
 bool                    g_testTracks = false;
 double                  g_terrainSpacing = 0;  // the loaded track's heightmap spacing (SetTerrain; 0 unknown)
+std::string             g_namedTrack;          // the track the game's recording names (SetTrackName; "" none)
+int                     g_named = -1;          // into g_tracks: that one (-1 not found / not yet)
 
-// Whether a track could be the one loaded (its heightmap's spacing the same, where both are known).
+// Whether a track could be the one loaded (its heightmap's spacing the same, where both are known; the
+// one the game's recording names, when it names one we have).
 bool Candidate(const Track& t)
 {
+    if (g_named >= 0 && static_cast<size_t>(g_named) < g_tracks.size())
+        return &t == &g_tracks[static_cast<size_t>(g_named)];
     return g_terrainSpacing <= 0 || t.spacing <= 0 || std::fabs(t.spacing - g_terrainSpacing) < 1e-3;
+}
+
+bool SameName(const std::string& a, const std::string& b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    return true;
 }
 
 struct BestLap {
@@ -542,6 +558,8 @@ void SetTerrain(double spacing)
 
 void NewTrack()
 {
+    g_namedTrack.clear();
+    g_named = -1;
     for (Track& t : g_tracks) {
         t.last = -1;
         t.streak = 0;
@@ -610,6 +628,25 @@ void Update(double now, bool have, const double position[3])
         std::lock_guard<std::mutex> lock(g_loadedMutex);
         g_tracks = std::move(g_loaded);
         g_taken = true;
+    }
+    // The track the game's recording names: taken at once (a stadium's tracks share their start gate's
+    // place: standing in it told another one).
+    if (!g_namedTrack.empty() && g_named < 0 && !g_tracks.empty()) {
+        std::string name = g_namedTrack;
+        if (!name.empty() && name[0] == '@')
+            name.erase(0, 1);
+        for (size_t i = 0; i < g_tracks.size() && g_named < 0; ++i)
+            if (SameName(g_tracks[i].name, name))
+                g_named = static_cast<int>(i);
+        if (g_named < 0) {
+            Log("lap timer: the game's recording says the track is %s: no timing gates of that name found", name.c_str());
+            g_namedTrack.clear();
+        } else if (g_t.track != g_named) {
+            Log("lap timer: the game's recording says the track is %s", name.c_str());
+            ResetTiming(g_named);
+        } else {
+            g_t.recheck = false;
+        }
     }
     // (Not known for a moment - your bike lost: the last place is kept, and the step from it checked when
     // it's known again; started afresh, a gate crossed meanwhile was missed.)
@@ -791,6 +828,33 @@ void Update(double now, bool have, const double position[3])
             g_t.nearest = std::min(g_t.nearest, std::sqrt((x - g.cx) * (x - g.cx) + (z - g.cz) * (z - g.cz)));
         }
     }
+}
+
+void SetTrackName(const std::string& name)
+{
+    if (name == g_namedTrack)
+        return;
+    g_namedTrack = name;
+    g_named = -1;  // (looked for in Update, once the tracks are read)
+}
+
+unsigned CourseId() { return g_t.track >= 0 ? static_cast<unsigned>(g_t.track) + 1 : 0; }
+
+bool CourseOf(std::vector<double>& gates, std::vector<int>& first, std::vector<int>& normal)
+{
+    if (g_t.track < 0)
+        return false;
+    const Track& t = g_tracks[static_cast<size_t>(g_t.track)];
+    gates.clear();
+    for (const Gate& g : t.gates) {
+        gates.push_back(g.cx);
+        gates.push_back(g.cz);
+        gates.push_back(g.dx);
+        gates.push_back(g.dz);
+    }
+    first = t.first;
+    normal = t.normal;
+    return true;
 }
 
 Display Current(double now)

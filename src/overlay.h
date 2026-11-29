@@ -24,6 +24,7 @@ struct NameTag {
     float       distance = 0;  // from the camera (the nearest ones keep their place, the others make way)
     float       height = 16, alpha = 1;  // its text's, pixels
     const char* name = "";
+    int         place = 0;     // the rider's place in the race (1 the leader), shown in front; 0 none
     float*      lift = nullptr;  // kept with the rider: how far it has moved up, out of another's way
 };
 void OverlayNameTags(NameTag* tags, int count, int width, int height, float dt, bool stateSaved, int depthFunc);

@@ -30,6 +30,14 @@ uniform mat4  u_proj;      // view -> clip
 uniform vec2  u_texel;     // 1 / full resolution
 uniform float u_skyDepth;  // depth values at or above this are the sky
 
+// A colour from a float target, made safe: a NaN or an infinity (one bad pixel, a division by nothing in
+// some effect) spread by the passes that gather from many pixels - bloom most of all, level by level -
+// into solid black blocks round a rider (players saw it spectating another rider). Nothing there instead.
+vec3 Finite(vec3 v)
+{
+    return (any(isnan(v)) || any(isinf(v))) ? vec3(0.0) : clamp(v, vec3(0.0), vec3(65000.0));
+}
+
 vec3 ViewPos(vec2 uv, float d)
 {
     vec4 p = u_invProj * vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
@@ -169,6 +177,9 @@ uniform sampler2D u_depth;
 uniform sampler2D u_terrainDepth;
 uniform sampler2D u_light;      // half resolution: AO, sun
 uniform sampler2D u_detail;     // tiling dirt detail: normal xy, height, albedo
+uniform sampler2D u_detailFrag; // Dirt texture woodchip / rocky: r how much of a texel is a fragment (a chip, a stone), g its tone (times r)
+uniform float u_fragOn;         // 0: none (default, hardpack)
+uniform vec3  u_fragDark, u_fragLight;  // a fragment's colour, dark to light tone, over the ground's own brightness
 uniform sampler2D u_snowPuffs;  // tiling snow clumps: normal xy, height (MakeSnowPuffTexture)
 uniform sampler2D u_skyShot;    // the window's image once the game had drawn its sky (SnapshotSky)
 uniform float u_skyShotOn;
@@ -184,16 +195,16 @@ uniform float u_ao;
 uniform float u_shadow;
 uniform float u_dirt;
 uniform float u_dirtScale;
-uniform float u_ultra;          // Config::ultraGraphics: the ground's detail further out, stronger, with patches
+uniform float u_ultra;          // Config::dirtTexture hardpack: the ground's detail further out, stronger, with patches
 // The ground's patterns are laid over the world at fixed frequencies (per game unit): the detail
 // texture's scales and the procedural noises (kPattern* below, postfx.cpp's kPatterns). The
 // world position the shader has is the camera's wrapped every 64 units (float precision) plus the
 // pixel's offset from it, and a pattern's phase can't be taken from that: it jumped at every wrap,
 // the whole ground's texture changing under you every 20 m. Each pattern's phase at the camera's
 // true position comes from the CPU instead, in double precision, as its whole part and fraction.
-uniform float u_freq[20];
-uniform vec3  u_phaseI[20];
-uniform vec3  u_phaseF[20];
+uniform float u_freq[23];
+uniform vec3  u_phaseI[23];
+uniform vec3  u_phaseF[23];
 uniform float u_haveTerrain;
 uniform sampler2D u_markMap;    // tire marks on the ground (see postfx.cpp: TireMarks)
 uniform float u_marks;          // 0 = off
@@ -244,6 +255,13 @@ uniform float u_groundBright;   // 1..3: the ground alone brighter (Config::grou
 uniform float u_dirtColor;      // 0..2: how strong the dirt's colour is, 1 as the track has it (Config::dirtColor)
 uniform vec3  u_dirtShade;      // the dirt's new colour (linear, luma 1) (Config::dirtShade)
 uniform float u_dirtShadeLight; // and how bright, next to the track's own dirt; 0: as the track has it
+uniform sampler2D u_tillMap;    // tilled dirt (tilled.h): r how far left (+) or right of a ridden line (game units), g how surely
+uniform float u_till;           // 0: off (or nothing to go by yet)
+uniform vec2  u_tillCam;        // the camera in the map, texels
+uniform vec3  u_tillU, u_tillV; // the world's x and z in view space, over the map's texel (texels a unit)
+uniform float u_tillSize;       // the map's texels to a side
+uniform float u_tillTexel;      // and its texel, game units
+uniform float u_paintYellow;    // the loaded track's own paint's yellow (tilled.h PaintYellow; -1: not known, or a sand track)
 uniform vec3  u_dirtLight;      // takes the colour of the track's light out of the ground's (1 1 1: white light)
 uniform float u_shadowCast;     // 0: nothing cast into the map (bikes and objects both off): not looked up
 uniform vec3  u_lightView;      // toward the light, view space
@@ -259,6 +277,9 @@ uniform vec3  u_headColor;      // the light's colour (white or amber, Config::h
 uniform float u_headReach;      // how far it reaches (1 = level; more aimed up, less aimed down)
 uniform float u_snow;           // WEATHER: 0..1 snow on the ground and an overcast sky (0: no weather)
 uniform float u_snowAmount;     // how much of it lies on the ground (Config::snowAmount: 0.75 the snow as it was made)
+uniform float u_leaves;         // WEATHER autumn: how many leaves lie on the ground (Config::leafAmount; 0 off)
+uniform sampler2D u_leafTex;    // leaf litter (tiling): r how much is a leaf, g its colour, b its shade, a which leaf (0..1)
+uniform vec2  u_leafPhaseA, u_leafPhaseB;  // the two (turned) leaf layers' phase at the camera (CPU, double)
 uniform float u_overcast;       // WEATHER: 0..1 how overcast the sky is (snow or rain)
 uniform float u_weatherHaze;    // 0..1 the haze the falling snow or rain makes in the distance
 uniform vec3  u_weatherFog;     // that haze's colour (as bright as the light of the time of day)
@@ -409,7 +430,8 @@ const int kPatternDirt = 0, kPatternDirtFine = 1, kPatternClods = 2, kPatternPat
           kPatternRutFloor = 5, kPatternRutClods = 6, kPatternRutCrumbs = 7, kPatternDrifts = 8, kPatternDriftsFine = 9,
           kPatternSnow = 10, kPatternPuddles = 11, kPatternPuddlesFine = 12, kPatternRipples = 13,
           kPatternSnowPuffs = 14, kPatternSnowClumps = 15, kPatternSnowGrain = 16, kPatternSnowWarp = 17,
-          kPatternSnowWaves = 18, kPatternSnowRipple = 19;
+          kPatternSnowWaves = 18, kPatternSnowRipple = 19, kPatternTillLumps = 20, kPatternLeaves = 21,
+          kPatternLeavesB = 22;
 
 // wp (the shader's world position: the wrapped camera plus the pixel's offset) times pattern k's
 // frequency: its fraction-carrying part, small and exact - the pixel's offset scaled, plus the
@@ -482,6 +504,35 @@ vec4 DetailTexel(vec3 wp, vec3 dwx, vec3 dwy, vec3 w, int k, vec2 shift, out vec
     return tx * w.x + ty * w.y + tz * w.z;
 }
 
+// DetailTexel, with the fragments (Dirt texture woodchip / rocky: u_detailFrag) read where its top face's
+// texels are, blended the same way (so a chip's colour lies on its own bump): frag.x how much is a fragment,
+// frag.y its tone.
+vec4 DetailTexelFrag(vec3 wp, vec3 dwx, vec3 dwy, vec3 w, int k, vec2 shift, out vec3 bump, out vec2 frag)
+{
+    float s = u_freq[k];
+    vec3 q = PatternPos(wp, k);
+    NoTile v = NoTileAt(wp, k);
+    vec2 uv = q.xz + shift, gx = dwx.xz * s, gy = dwy.xz * s;
+    vec4 a = textureGrad(u_detail, uv + v.a, gx, gy);
+    vec4 b = textureGrad(u_detail, uv + v.b, gx, gy);
+    float t = smoothstep(0.2, 0.8, v.t - 0.1 * dot(a.ba - b.ba, vec2(1.0)));
+    vec2 fa = textureGrad(u_detailFrag, uv + v.a, gx, gy).rg, fb = textureGrad(u_detailFrag, uv + v.b, gx, gy).rg;
+    vec2 f = mix(fa, fb, t);
+    frag = vec2(f.x, f.y / max(f.x, 1e-3));
+    vec4 ty = mix(a, b, t);
+    if (w.y > 0.98) {
+        vec2 g = ty.rg * 2.0 - 1.0;
+        bump = vec3(g.x, 0.0, g.y);
+        return ty;
+    }
+    vec4 tx = ReadNoTile(q.zy + shift, dwx.zy * s, dwy.zy * s, v);
+    vec4 tz = ReadNoTile(q.xy + shift, dwx.xy * s, dwy.xy * s, v);
+    vec2 gxx = tx.rg * 2.0 - 1.0, gyy = ty.rg * 2.0 - 1.0, gzz = tz.rg * 2.0 - 1.0;
+    bump = vec3(0.0, gxx.y, gxx.x) * w.x + vec3(gyy.x, 0.0, gyy.y) * w.y + vec3(gzz.x, gzz.y, 0.0) * w.z;
+    frag.x *= w.y;
+    return tx * w.x + ty * w.y + tz * w.z;
+}
+
 // Fine detail laid over the ground in world space (triplanar, two scales), lit by the sun. Ultra
 // graphics: a third, coarser scale (clods, a couple of metres a tile), every scale reaching about
 // five times further out, the bumps standing out more against the sun (more of the light coming
@@ -500,12 +551,25 @@ vec3 Dirt(vec3 c, vec3 wp, vec3 dwx, vec3 dwy, vec3 n, float z, float mask)
     fades[2] = ultra ? 1.0 - smoothstep(50.0 * m, 100.0 * m, z) : 0.0;
     vec3 bump = vec3(0.0);
     vec2 tone = vec2(0.0);
+    bool frags = u_fragOn > 0.5;
+    float bare = 1.0, fragSum = 0.0, fragTone = 0.0;  // (woodchip / rocky: how much isn't a fragment, and theirs)
     for (int k = 0; k < 3; ++k) {
         if (fades[k] <= 0.0)
             continue;
         vec3 b;
-        vec4 t = DetailTexel(wp, dwx, dwy, w, k == 0 ? kPatternDirt : k == 1 ? kPatternDirtFine : kPatternClods,
-                             k == 2 ? vec2(0.37, 0.71) : vec2(0.0), b);
+        int kind = k == 0 ? kPatternDirt : k == 1 ? kPatternDirtFine : kPatternClods;
+        vec2 shift = k == 2 ? vec2(0.37, 0.71) : vec2(0.0);
+        vec4 t;
+        if (frags && k != 1) {  // (not the fine scale's: its fragments would be under a millimetre)
+            vec2 fr;
+            t = DetailTexelFrag(wp, dwx, dwy, w, kind, shift, b, fr);
+            float cover = fr.x * fades[k];
+            bare *= 1.0 - cover;
+            fragSum += cover;
+            fragTone += fr.y * cover;
+        } else {
+            t = DetailTexel(wp, dwx, dwy, w, kind, shift, b);
+        }
         float f = fades[k] * (k == 0 ? 0.7 : k == 1 ? 1.0 : 0.8);
         bump += b * f;
         tone += (t.ba - 0.5) * f;
@@ -519,6 +583,13 @@ vec3 Dirt(vec3 c, vec3 wp, vec3 dwx, vec3 dwy, vec3 n, float z, float mask)
     float cavity = 1.0 + tone.x * (ultra ? 0.7 : 0.5);
     float albedo = 1.0 + tone.y * (ultra ? 0.8 : 0.55);
     vec3 lit = c * (shade * cavity * albedo);
+    // Woodchip / rocky: the fragments their own colour (bark and wood, grey stone), as bright as the
+    // ground they lie on, lit by their own bumps and as varied (further out, where they blur together,
+    // the ground went flat grey otherwise).
+    if (frags && bare < 0.999) {
+        vec3 fc = vec3(Luma(lit)) * mix(u_fragDark, u_fragLight, fragTone / max(fragSum, 1e-4));
+        lit = mix(lit, fc, 1.0 - bare);
+    }
     if (ultra) {
         // (Warm where the sun catches a crumb, cool in its shadow - the sky lighting it there.)
         lit *= mix(vec3(0.95, 0.98, 1.05), vec3(1.04, 1.0, 0.95), clamp((shade - 0.7) / 0.6, 0.0, 1.0));
@@ -543,6 +614,64 @@ vec4 DetailAt(vec3 wp, vec3 dwx, vec3 dwy, vec3 n, int k)
     w /= (w.x + w.y + w.z);
     vec3 unused;
     return DetailTexel(wp, dwx, dwy, w, k, vec2(0.0), unused);
+}
+
+// How much a ground colour's yellow (the light's colour taken out: (g - b) / (r - b)) is the loaded track's
+// own paint's, when that paint is yellow enough to pass for sand: a supercross track's dirt is as yellow
+// as sand is elsewhere (Philadelphia's 0.55-0.59), and was left alone as sand.
+float TrackPaint(float yellow)
+{
+    return u_paintYellow > 0.43 ? 1.0 - smoothstep(0.08, 0.14, abs(yellow - u_paintYellow)) : 0.0;
+}
+// How much it's dirt by its yellow: not sand (sand is yellower than brown dirt), or the track's own paint.
+float NotSand(float yellow) { return max(1.0 - smoothstep(0.43, 0.49, yellow), TrackPaint(yellow)); }
+
+// Tilled dirt (Config::tilledDirt): the dirt worked into rows beside the line a rider took there (the
+// map: how far left or right of it this is, so the rows bend with it), with loose clumps over them; where
+// nobody has ridden yet, the clumps alone (churned). Round-topped ridges, sharp furrows, 0.8 m apart and
+// 10 cm deep, lit as Dirt lights its bumps; the rows let go before they're finer than a pixel. tamped: how
+// much a tire has dug and packed it here (tamped: a rut - no rows in it, few clumps).
+vec3 Tilled(vec3 c, vec3 p, vec3 wp, vec3 dwx, vec3 dwy, vec3 n, float z, float mask, float tamped)
+{
+    float m = u_metre;
+    mask *= 1.0 - smoothstep(30.0 * m, 70.0 * m, z);
+    if (mask < 0.004)
+        return c;
+    vec2 t = u_tillCam + vec2(dot(p, u_tillU), dot(p, u_tillV));  // texels
+    float inMap = step(0.0, t.x) * step(0.0, t.y) * step(t.x, u_tillSize) * step(t.y, u_tillSize);
+    vec2 uv = t / u_tillSize;
+    float e = 1.0 / u_tillSize;
+    vec2 here = texture(u_tillMap, uv).rg;
+    float ax = texture(u_tillMap, uv + vec2(e, 0.0)).r, az = texture(u_tillMap, uv + vec2(0.0, e)).r;
+    // The way across the rows (world x, z): a unit long within a line's reach. Not so where two lines meet
+    // or the learnt part ends - no rows there, rather than rows squeezed or smeared.
+    vec2 g = vec2(ax - here.r, az - here.r) / u_tillTexel;
+    float glen = length(g);
+    vec2 gd = g / max(glen, 1e-4);
+    float rows = here.g * inMap * smoothstep(0.3, 0.5, glen) * (1.0 - smoothstep(2.2, 3.0, glen)) * (1.0 - tamped);
+    float period = 0.8 * m;
+    float span = max(abs(dot(dwx.xz, gd)), abs(dot(dwy.xz, gd))) / period;  // rows a pixel spans
+    rows *= 1.0 - smoothstep(0.15, 0.35, span);  // (before they shimmer)
+    float x = 3.14159265 * here.r / period;
+    float s = sin(x);
+    float h = abs(s);  // 0 in a furrow, 1 on a ridge's top
+    float slope = 3.14159265 * cos(x) * (s < 0.0 ? -1.0 : 1.0) * (0.1 * m) / period;
+    // The clumps: the detail texture read large, nearer only.
+    float lumps = (1.0 - smoothstep(10.0 * m, 35.0 * m, z)) * (1.0 - 0.8 * tamped);
+    vec3 w = pow(abs(n), vec3(4.0));
+    w /= (w.x + w.y + w.z);
+    vec3 lb = vec3(0.0);
+    vec4 lt = vec4(0.5);
+    if (lumps > 0.0)
+        lt = DetailTexel(wp, dwx, dwy, w, kPatternTillLumps, vec2(0.29, 0.83), lb);
+    vec3 nd = normalize(n - vec3(gd.x, 0.0, gd.y) * (slope * rows) + lb * (lumps * (1.4 + 0.8 * (1.0 - rows))));
+    float before = max(dot(n, u_lightWorld), 0.0) * 0.8 + 0.3;
+    float after = max(dot(nd, u_lightWorld), 0.0) * 0.8 + 0.3;
+    float shade = clamp(after / before, 0.45, 1.7);
+    float cavity = mix(1.0, mix(0.62, 1.08, h), rows) * (1.0 + (lt.b - 0.5) * 0.6 * lumps);
+    float albedo = 1.0 + (lt.a - 0.5) * 0.5 * lumps;
+    vec3 lit = c * (shade * cavity * albedo * 0.93);  // (freshly worked: a touch darker)
+    return mix(c, lit, mask);
 }
 
 float ValueNoise(vec3 p)
@@ -640,8 +769,8 @@ vec3 TireMarks(vec3 c, vec3 p, vec3 wp, vec3 dwx, vec3 dwy, vec3 n, vec2 lFloor,
     float depth = min(m * k, 1.0);
     float l = max(Luma(c), 1e-3);
     vec3 col = mix(c, vec3(l), 0.22 * depth);  // packed earth varies less than the surface
-    col *= vec3(1.04, 1.0, 0.94);              // a breath of warmth, the hue kept
-    col *= mix(1.0, 0.62, depth);              // and darker: the press, not a paint
+    col *= mix(vec3(1.0), vec3(1.07, 0.99, 0.87), depth);  // browner (the user: "slightly darker brown")
+    col *= mix(1.0, 0.55, depth);              // and darker: the press, not a paint
     // The ground already wears the detail texture, so the floor wears it again only lightly:
     // its grain then reads as the same dirt pressed close, not as a second layer of it.
     col *= 1.0 + (tex.a - 0.5) * 0.25 * depth;
@@ -787,6 +916,74 @@ vec3 Snow(vec3 c, vec3 wp, vec3 dwx, vec3 dwy, vec3 n, vec3 nb, float z, float g
     col = mix(col, snow * 1.06, lip * (1.0 - slushy) * 0.8);  // the snow pushed aside, fresh and lit
     cover = settled * (1.0 - slushy) * ground;
     return mix(c, mix(wet, col, settled), ground);
+}
+
+
+)GLSL" R"GLSL(
+// An autumn leaf's colour (linear albedo) by a number 0..1: deep red, red-orange, orange, golden yellow,
+// brown, now and then a yellow-green one not turned yet.
+vec3 LeafColour(float h)
+{
+    const vec3 c0 = vec3(0.42, 0.05, 0.03), c1 = vec3(0.62, 0.14, 0.03), c2 = vec3(0.74, 0.30, 0.04);
+    const vec3 c3 = vec3(0.72, 0.50, 0.06), c4 = vec3(0.30, 0.15, 0.06), c5 = vec3(0.42, 0.40, 0.08);
+    float x = clamp(h, 0.0, 1.0) * 5.0;
+    return x < 1.0 ? mix(c0, c1, x) : x < 2.0 ? mix(c1, c2, x - 1.0) : x < 3.0 ? mix(c2, c3, x - 2.0)
+         : x < 4.0 ? mix(c3, c4, x - 3.0) : mix(c4, c5, x - 4.0);
+}
+// A maple leaf's outline in its own square (-1..1, the stem at -y, the tip at +y): > 0 inside. Five
+// pointed lobes - the long one at the tip, two at the sides, two small ones by the stem - with deep notches
+// between them, a toothed edge, and its stem. jag: how toothed (0..1).
+float LeafShape(vec2 q, float jag)
+{
+    vec2 p = q - vec2(0.0, -0.1);
+    float a = atan(p.x, p.y);  // (0 at the tip, +-pi at the stem)
+    float r = 0.36;
+    r += 0.52 * pow(max(0.0, 1.0 - abs(a) / 0.7), 1.1);
+    r += 0.47 * pow(max(0.0, 1.0 - abs(abs(a) - 1.2) / 0.62), 1.1);
+    r += 0.26 * pow(max(0.0, 1.0 - abs(abs(a) - 2.2) / 0.55), 1.1);
+    r += (0.02 + 0.03 * jag) * abs(sin(a * 22.0));
+    float leaf = r - length(p);
+    float stem = min(0.035 - abs(q.x), min(q.y + 1.0, -0.1 - q.y));
+    return max(leaf, stem);
+}
+
+// Autumn: fallen leaves on the ground (two layers of the litter texture, a metre and 0.73 m a tile, so its
+// tiling doesn't show), more in some places than others; as many as the slider says (each leaf has its
+// own number: those under the amount lie there), fewer in the ruts (pressed in, pushed aside). Lit as the
+// snow is, by the ground's broad shape, under the shadows and the light the composite lays on after.
+vec3 Leaves(vec3 c, vec3 wp, vec3 dwx, vec3 dwy, vec3 nb, float ground, vec2 rut)
+{
+    float s1 = u_freq[kPatternLeaves], s2 = u_freq[kPatternLeavesB];
+    // (Each layer turned its own way: their repeats, lined up with the world's axes, read as rows running to
+    // the horizon.)
+    const mat2 turnA = mat2(0.921, 0.391, -0.391, 0.921), turnB = mat2(0.602, -0.799, 0.799, 0.602);
+    // (Placed from the camera: its own phase in the turned layer comes from the CPU, in double - turning
+    // PatternPos's fraction alone moved the leaves each time the camera crossed a metre.)
+    vec2 offset = (wp - u_camWrapped).xz;
+    vec4 a = textureGrad(u_leafTex, turnA * offset * s1 + u_leafPhaseA, turnA * dwx.xz * s1, turnA * dwy.xz * s1);
+    vec4 b = textureGrad(u_leafTex, turnB * offset * s2 + u_leafPhaseB + vec2(0.37, 0.61), turnB * dwx.xz * s2,
+                         turnB * dwy.xz * s2);
+    // (Scattered: the litter itself is leaves well apart. The amount: how much of the ground has them - a
+    // broad noise over the track, the slider letting more of it in - and at the top of it a second layer.
+    // Nothing here depends on the texture's own blending far off, so they hold still as you ride.)
+    float spread = PatternNoise(wp, kPatternDrifts) * 0.7 + PatternNoise(wp, kPatternDriftsFine) * 0.3;
+    float here = smoothstep(1.0 - u_leaves, 1.0 - u_leaves + 0.3, spread + 0.15 * u_leaves);
+    a.r = max(a.r, 1e-3);  // (the texture is times how much of a texel is a leaf: divided back out)
+    float ca = a.r * here;
+    float cb = b.r * here * smoothstep(0.7, 1.0, u_leaves) * smoothstep(0.3, 0.7, spread);
+    float cover = ca + cb * (1.0 - ca);
+    if (cover < 0.003)
+        return c;
+    vec3 la = LeafColour(a.g / a.r) * (0.45 + 0.75 * a.b / a.r), lb = LeafColour(b.g / max(b.r, 1e-3)) * (0.45 + 0.75 * b.b / max(b.r, 1e-3));
+    vec3 leaf = (la * ca + lb * cb * (1.0 - ca)) / cover;
+    float sunW = 0.6 * (1.0 - 0.5 * u_overcast);
+    float flatL = 1.0 - sunW + sunW * max(dot(u_up, u_lightWorld), 0.0);
+    float shading = clamp((1.0 - sunW + sunW * max(dot(nb, u_lightWorld), 0.0)) / max(flatL, 0.2), 0.6, 1.08);
+    float tamped = smoothstep(0.03, 0.25, max(rut.x, 0.7 * rut.y));
+    // (Far off, where the leaves are smaller than a pixel, a light scatter of their colour rather than rows of
+    // them glinting along the tiles.)
+    float distant = 1.0 - 0.9 * smoothstep(15.0 * u_metre, 45.0 * u_metre, length(wp - u_camWrapped));
+    return mix(c, leaf * shading, cover * ground * distant * (1.0 - 0.85 * tamped));
 }
 
 // How far (in game units) this pixel's ray has to go down along the ray to reach the groove's
@@ -1351,6 +1548,16 @@ void main()
                     }
                 }
             }
+            // Tilled dirt: only on the dirt (told from sand and grass as Dirt colour below tells it), under the
+            // fine detail and the tire marks.
+            if (u_till > 0.0 && ground > 0.0) {
+                vec3 own = c * u_dirtLight;
+                float yl = (own.g - own.b) / max(own.r - own.b, 1e-4);
+                float rd = smoothstep(0.02, 0.18, (own.r - own.g) / max(own.r, 1e-4));
+                vec2 rut = u_marks > 0.0 ? RutStatsAt(pD) : vec2(0.0);
+                c = Tilled(c, pD, wpD, dwxD, dwyD, nFloor, z, ground * rd * NotSand(yl),
+                           smoothstep(0.03, 0.25, max(rut.x, 0.7 * rut.y)));
+            }
             if (u_dirt > 0.0) {
                 float mask = ground * u_dirt * (u_ultra > 0.5 ? 1.0 - smoothstep(70.0 * u_metre, 110.0 * u_metre, z)
                                                               : 1.0 - smoothstep(45.0, 60.0, z));
@@ -1370,20 +1577,20 @@ void main()
                 vec3 own = c * u_dirtLight;
                 yellow = (own.g - own.b) / max(own.r - own.b, 1e-4);
                 reddish = smoothstep(0.02, 0.18, (own.r - own.g) / max(own.r, 1e-4));
-                sand = reddish * smoothstep(0.42, 0.52, yellow);
+                sand = reddish * smoothstep(0.42, 0.52, yellow) * (1.0 - TrackPaint(yellow));
             }
             // Dirt shade: the dirt another colour (rich brown, red clay), as bright as it was (times the shade's
             // own brightness) and in the track's light. Only the dirt, the same as the dirt colour below (not
             // sand, not grass); never brighter than its brightest colour was or 1, so it doesn't clip.
             if (u_dirtShadeLight > 0.0 && ground > 0.0) {
-                float dirt = ground * reddish * (1.0 - smoothstep(0.43, 0.49, yellow));
+                float dirt = ground * reddish * NotSand(yellow);
                 vec3 shade = u_dirtShade / u_dirtLight;
                 shade *= Luma(c) * u_dirtShadeLight / max(Luma(shade), 1e-5);
                 shade *= min(1.0, max(max(c.r, max(c.g, c.b)), 1.0) / max(shade.r, max(shade.g, shade.b)));
                 c = mix(c, shade, dirt);
             }
             if (u_dirtColor != 1.0 && ground > 0.0) {
-                float dirt = reddish * (1.0 - smoothstep(0.43, 0.49, yellow));
+                float dirt = reddish * NotSand(yellow);
                 // (Never so strong that its weakest colour - its blue - falls under a quarter of what it was: dirt
                 // already strongly coloured, under a warm sun, went neon orange.)
                 float l = Luma(c), least = min(c.r, min(c.g, c.b));
@@ -1395,6 +1602,10 @@ void main()
             if (u_snow > 0.0 && ground > 0.001)
                 c = Snow(c, wpD, dwx, dwy, nFloor, normalize(u_viewToWorld * BroadNormal(v_uv, p, nView)), z, ground,
                          u_marks > 0.0 ? RutStatsAt(pD) : vec2(0.0), snowCover);
+            // (Autumn: the fallen leaves, on the ground and in the ruts' floors, fewer there.)
+            if (u_leaves > 0.0 && ground > 0.001)
+                c = Leaves(c, wpD, dwxD, dwyD, normalize(u_viewToWorld * BroadNormal(v_uv, p, nView)), ground,
+                           u_marks > 0.0 ? RutStatsAt(pD) : vec2(0.0));
             // (Rain: the soaked dirt and the puddles, on what this pixel shows of the ground too - water
             // stands in a rut's floor.)
             // (Its slope over a metre or so, not the mesh's one flat face: see BroadNormal.)
@@ -1504,7 +1715,7 @@ void main()
         float shown = view == 2 ? g_viewSide : view == 3 ? g_viewCast : g_viewSide * g_viewCast;
         c = view == 1 ? tint * mix(0.25, 1.0, shown) : vec3(shown);
     }
-    o_color = vec4(c, 1.0);
+    o_color = vec4(Finite(c), 1.0);  // (see Finite)
 }
 )GLSL";
 
@@ -1908,6 +2119,14 @@ void main()
         float halfLength = shown + 0.5 * ml;
         v.xy += side * (c.x * shown) + along * (c.y * halfLength);
         a *= shown / halfLength;  // streaked: spread thinner
+    } else if (a_data.y > 3.5) {  // (autumn: a leaf, flipping over as it flutters down; a stick, thin, tumbling)
+        float turn = a_data.z * 6.2831853 + a_data.w * (a_data.z - 0.5) * 40.0;
+        vec2 q = c * shown;
+        if (a_data.y > 4.5)
+            q.x *= 0.14;
+        else
+            q.x *= 0.3 + 0.7 * abs(cos(a_data.w * (12.0 + 20.0 * a_data.z)));
+        v.xy += mat2(cos(turn), sin(turn), -sin(turn), cos(turn)) * q;
     } else {
         float turn = a_data.z * 6.2831853;
         v.xy += mat2(cos(turn), sin(turn), -sin(turn), cos(turn)) * (c * shown);
@@ -1933,6 +2152,7 @@ uniform float u_metre;
 uniform vec3  u_clodShade;  // a clod's colour against the dirt's (darker; mud in the rain, snow in the snow)
 uniform float u_dustBright; // the dust's against the dirt's
 uniform vec3  u_water;      // the rain's light (the water spray: muddy water lit by the grey sky)
+uniform vec3  u_leafLight;  // autumn: the light on the leaves and sticks
 in vec2  v_uv;
 in float v_alpha;
 in float v_kind;
@@ -1950,9 +2170,62 @@ float Noise(vec2 p)
     return mix(mix(Hash(i), Hash(i + vec2(1.0, 0.0)), f.x), mix(Hash(i + vec2(0.0, 1.0)), Hash(i + vec2(1.0, 1.0)), f.x), f.y);
 }
 
+// An autumn leaf's colour (linear albedo) by a number 0..1: deep red, red-orange, orange, golden yellow,
+// brown, now and then a yellow-green one not turned yet.
+vec3 LeafColour(float h)
+{
+    const vec3 c0 = vec3(0.42, 0.05, 0.03), c1 = vec3(0.62, 0.14, 0.03), c2 = vec3(0.74, 0.30, 0.04);
+    const vec3 c3 = vec3(0.72, 0.50, 0.06), c4 = vec3(0.30, 0.15, 0.06), c5 = vec3(0.42, 0.40, 0.08);
+    float x = clamp(h, 0.0, 1.0) * 5.0;
+    return x < 1.0 ? mix(c0, c1, x) : x < 2.0 ? mix(c1, c2, x - 1.0) : x < 3.0 ? mix(c2, c3, x - 2.0)
+         : x < 4.0 ? mix(c3, c4, x - 3.0) : mix(c4, c5, x - 4.0);
+}
+// A maple leaf's outline in its own square (-1..1, the stem at -y, the tip at +y): > 0 inside. Five
+// pointed lobes - the long one at the tip, two at the sides, two small ones by the stem - with deep notches
+// between them, a toothed edge, and its stem. jag: how toothed (0..1).
+float LeafShape(vec2 q, float jag)
+{
+    vec2 p = q - vec2(0.0, -0.1);
+    float a = atan(p.x, p.y);  // (0 at the tip, +-pi at the stem)
+    float r = 0.36;
+    r += 0.52 * pow(max(0.0, 1.0 - abs(a) / 0.7), 1.1);
+    r += 0.47 * pow(max(0.0, 1.0 - abs(abs(a) - 1.2) / 0.62), 1.1);
+    r += 0.26 * pow(max(0.0, 1.0 - abs(abs(a) - 2.2) / 0.55), 1.1);
+    r += (0.02 + 0.03 * jag) * abs(sin(a * 22.0));
+    float leaf = r - length(p);
+    float stem = min(0.035 - abs(q.x), min(q.y + 1.0, -0.1 - q.y));
+    return max(leaf, stem);
+}
+
 void main()
 {
     float d2 = dot(v_uv, v_uv);
+    if (v_kind > 3.5) {  // (autumn: leaves and sticks - their own shapes, not the round sprite)
+        if (v_alpha < 0.002)
+            discard;
+        float a2;
+        vec3 col2;
+        if (v_kind < 4.5) {
+            float inside = LeafShape(v_uv, step(0.6, fract(v_seed * 7.31)));
+            a2 = clamp(inside / max(fwidth(inside), 1e-3) + 0.5, 0.0, 1.0);
+            float vein = 1.0 - 0.25 * (1.0 - smoothstep(0.0, 0.06, abs(v_uv.x)));
+            col2 = LeafColour(fract(v_seed * 5.3)) * u_leafLight * (1.2 * vein);
+        } else {
+            float end = 1.0 - smoothstep(0.85, 1.0, abs(v_uv.y));
+            a2 = (1.0 - smoothstep(0.6, 1.0, abs(v_uv.x))) * end;
+            float grain = 0.75 + 0.5 * Noise(vec2(v_uv.y * 6.0, v_seed * 40.0));
+            col2 = vec3(0.17, 0.11, 0.07) * u_leafLight * grain * (1.1 - 0.4 * abs(v_uv.x));
+        }
+        a2 *= v_alpha;
+        float dd = texture(u_depth, gl_FragCoord.xy * u_texel).r;
+        if (dd < 0.999999) {
+            float nn = dd * 2.0 - 1.0;
+            float sceneZ = -(u_invProj[2][2] * nn + u_invProj[3][2]) / (u_invProj[2][3] * nn + u_invProj[3][3]);
+            a2 *= clamp((sceneZ - v_z) / (0.04 * u_metre), 0.0, 1.0);
+        }
+        o_color = vec4(col2 * a2, a2);
+        return;
+    }
     if (d2 > 1.0 || v_alpha < 0.002)
         discard;
     vec3 dirt = textureLod(u_dirt, vec2(0.5), 0.0).rgb;
@@ -2101,6 +2374,131 @@ void main()
 }
 )GLSL";
 
+// ---- Leaf fall (WEATHER autumn): leaves around the camera, as the snowfall's flakes are made ----------------
+// Each leaf a quad turning in the world (its own spin, a flutter from side to side), falling slowly with
+// the wind, its own colour; lit on either face (a leaf lets the light through), fainter rather than
+// smaller far off, softly behind what's nearer.
+constexpr const char* kLeafVertex = R"GLSL(
+uniform mat4  u_proj;
+uniform mat3  u_viewRot;
+uniform vec3  u_camBox;
+uniform float u_box;
+uniform float u_time;
+uniform vec3  u_fall;        // world: a leaf's fall in a second
+uniform vec3  u_drift;       // world: how far the wind has carried them
+uniform vec3  u_sway1, u_sway2;
+uniform vec3  u_light;       // world, toward the sun
+uniform float u_size;        // a leaf's half length
+uniform float u_pixel;
+uniform float u_metre;
+out vec2  v_corner;
+out float v_alpha;
+out float v_z;
+out float v_seed;
+out float v_lit;
+
+uint Hash(uint x)
+{
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+float Random(uint leaf, uint k) { return float(Hash(leaf * 12u + k) & 0xffffffu) / 16777216.0; }
+
+void main()
+{
+    int leaf = gl_VertexID / 6, corner = gl_VertexID - leaf * 6;
+    vec2 c = vec2((corner == 1 || corner == 2 || corner == 4) ? 1.0 : -1.0,
+                  (corner == 2 || corner == 4 || corner == 5) ? 1.0 : -1.0);
+    uint id = uint(leaf);
+    vec3 base = vec3(Random(id, 0u), Random(id, 1u), Random(id, 2u)) * u_box;
+    float pace = 0.7 + 0.6 * Random(id, 3u), phase = Random(id, 4u) * 6.2831853;
+    float flutter = (0.9 + 0.8 * Random(id, 5u));
+    vec3 sway = (u_sway1 * sin(u_time * flutter + phase) + u_sway2 * cos(u_time * flutter * 0.7 + phase * 1.3)) * (0.45 * u_metre);
+    vec3 at = base + u_fall * (pace * u_time) + u_drift + sway;
+    vec3 rel = (fract((at - u_camBox) / u_box + 0.5) - 0.5) * u_box;
+    // Its spin: the leaf's plane turning about an axis of its own.
+    float spin = u_time * (1.5 + 2.5 * Random(id, 6u)) + phase;
+    vec3 axis = normalize(vec3(Random(id, 7u), Random(id, 8u), Random(id, 9u)) - 0.5);
+    vec3 e1 = normalize(cross(axis, abs(axis.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 e2 = cross(axis, e1);
+    vec3 a1 = e1 * cos(spin) + e2 * sin(spin), a2 = cross(axis, a1);
+    vec3 normal = axis;
+    float r = u_size * (0.7 + 0.6 * Random(id, 10u));
+    vec3 v = u_viewRot * rel;
+    float z = -v.z;
+    float least = 0.75 * u_pixel * max(z, 0.0);
+    float grow = max(1.0, least / r);
+    vec3 offset = u_viewRot * ((a1 * c.x + a2 * c.y) * r * grow);
+    v_alpha = (1.0 / (grow * grow)) * smoothstep(0.8 * u_metre, 1.8 * u_metre, z)  // (a leaf right at the lens: a pale blur)
+            * (1.0 - smoothstep(0.38 * u_box, 0.5 * u_box, length(rel)));
+    v_corner = c;
+    v_z = z;
+    v_seed = Random(id, 11u);
+    v_lit = 0.45 + 0.55 * abs(dot(normal, u_light));
+    gl_Position = u_proj * vec4(v + offset, 1.0);
+}
+)GLSL";
+
+constexpr const char* kLeafFragment = R"GLSL(
+uniform sampler2D u_depth;
+uniform mat4  u_invProj;
+uniform vec2  u_texel;
+uniform float u_metre;
+uniform vec3  u_colour;      // the light on them, as the time of day lights the scene
+in vec2  v_corner;
+in float v_alpha;
+in float v_z;
+in float v_seed;
+in float v_lit;
+out vec4 o_color;
+)GLSL" R"GLSL(
+// An autumn leaf's colour (linear albedo) by a number 0..1: deep red, red-orange, orange, golden yellow,
+// brown, now and then a yellow-green one not turned yet.
+vec3 LeafColour(float h)
+{
+    const vec3 c0 = vec3(0.42, 0.05, 0.03), c1 = vec3(0.62, 0.14, 0.03), c2 = vec3(0.74, 0.30, 0.04);
+    const vec3 c3 = vec3(0.72, 0.50, 0.06), c4 = vec3(0.30, 0.15, 0.06), c5 = vec3(0.42, 0.40, 0.08);
+    float x = clamp(h, 0.0, 1.0) * 5.0;
+    return x < 1.0 ? mix(c0, c1, x) : x < 2.0 ? mix(c1, c2, x - 1.0) : x < 3.0 ? mix(c2, c3, x - 2.0)
+         : x < 4.0 ? mix(c3, c4, x - 3.0) : mix(c4, c5, x - 4.0);
+}
+// A maple leaf's outline in its own square (-1..1, the stem at -y, the tip at +y): > 0 inside. Five
+// pointed lobes - the long one at the tip, two at the sides, two small ones by the stem - with deep notches
+// between them, a toothed edge, and its stem. jag: how toothed (0..1).
+float LeafShape(vec2 q, float jag)
+{
+    vec2 p = q - vec2(0.0, -0.1);
+    float a = atan(p.x, p.y);  // (0 at the tip, +-pi at the stem)
+    float r = 0.36;
+    r += 0.52 * pow(max(0.0, 1.0 - abs(a) / 0.7), 1.1);
+    r += 0.47 * pow(max(0.0, 1.0 - abs(abs(a) - 1.2) / 0.62), 1.1);
+    r += 0.26 * pow(max(0.0, 1.0 - abs(abs(a) - 2.2) / 0.55), 1.1);
+    r += (0.02 + 0.03 * jag) * abs(sin(a * 22.0));
+    float leaf = r - length(p);
+    float stem = min(0.035 - abs(q.x), min(q.y + 1.0, -0.1 - q.y));
+    return max(leaf, stem);
+}
+
+void main()
+{
+    float inside = LeafShape(v_corner, step(0.6, fract(v_seed * 7.31)));
+    float a = clamp(inside / max(fwidth(inside), 1e-3) + 0.5, 0.0, 1.0) * v_alpha;
+    if (a < 0.003)
+        discard;
+    float d = texture(u_depth, gl_FragCoord.xy * u_texel).r;
+    if (d < 0.999999) {
+        float n = d * 2.0 - 1.0;
+        float sceneZ = -(u_invProj[2][2] * n + u_invProj[3][2]) / (u_invProj[2][3] * n + u_invProj[3][3]);
+        a *= clamp((sceneZ - v_z) / (0.1 * u_metre + 0.02 * v_z), 0.0, 1.0);
+    }
+    float vein = 1.0 - 0.25 * (1.0 - smoothstep(0.0, 0.06, abs(v_corner.x)));  // (its midrib)
+    vec3 col = LeafColour(v_seed) * u_colour * (v_lit * vein * 1.4);
+    o_color = vec4(col * a, a);  // premultiplied
+}
+)GLSL";
+
 // ---- Bloom: 13-tap downsample (the first one also keeps only what's bright) ----------------
 constexpr const char* kBloomDown = R"GLSL(
 uniform sampler2D u_src;
@@ -2108,7 +2506,7 @@ uniform vec2  u_srcTexel;
 uniform float u_prefilter;
 uniform float u_threshold;
 
-vec3 S(vec2 o) { return textureLod(u_src, v_uv + o * u_srcTexel, 0.0).rgb; }
+vec3 S(vec2 o) { return Finite(textureLod(u_src, v_uv + o * u_srcTexel, 0.0).rgb); }
 
 void main()
 {
@@ -2132,7 +2530,7 @@ constexpr const char* kBloomUp = R"GLSL(
 uniform sampler2D u_src;
 uniform vec2 u_srcTexel;
 
-vec3 S(vec2 o) { return textureLod(u_src, v_uv + o * u_srcTexel, 0.0).rgb; }
+vec3 S(vec2 o) { return Finite(textureLod(u_src, v_uv + o * u_srcTexel, 0.0).rgb); }
 
 void main()
 {
@@ -2164,7 +2562,7 @@ void main()
         vec2 o = (uv - u_sunUV) * vec2(u_aspect, 1.0);
         float near = exp(-dot(o, o) * 9.0);
         if (IsSky(textureLod(u_depth, uv, 0.0).r))
-            sum += textureLod(u_src, uv, 0.0).rgb * (near * decay);
+            sum += Finite(textureLod(u_src, uv, 0.0).rgb) * (near * decay);
         decay *= 0.965;
     }
     o_color = vec4(sum * (2.5 / float(kSamples)), 1.0);
@@ -2359,7 +2757,7 @@ void main()
     float focus = textureLod(u_focus, vec2(0.5), 0.0).r;
     float centerZ = LinearZ(textureLod(u_depth, v_uv, 0.0).r);
     float centerSize = Coc(centerZ, focus);
-    vec3 color = textureLod(u_src, v_uv, 0.0).rgb;
+    vec3 color = Finite(textureLod(u_src, v_uv, 0.0).rgb);
     float total = 1.0;
     float radius = u_radScale;
     float angle = Noise(gl_FragCoord.xy) * 6.2831853;
@@ -2367,7 +2765,7 @@ void main()
         if (radius >= u_maxBlur)
             break;
         vec2 uv = v_uv + vec2(cos(angle), sin(angle)) * u_halfTexel * radius;
-        vec3 sampleColor = textureLod(u_src, uv, 0.0).rgb;
+        vec3 sampleColor = Finite(textureLod(u_src, uv, 0.0).rgb);
         float sampleZ = LinearZ(textureLod(u_depth, uv, 0.0).r);
         float sampleSize = Coc(sampleZ, focus);
         if (sampleZ > centerZ)
@@ -2396,8 +2794,8 @@ void main()
     float focus = textureLod(u_focus, vec2(0.5), 0.0).r;
     float z = LinearZ(textureLod(u_depth, v_uv, 0.0).r);
     float coc = clamp(abs(1.0 - focus / z) * u_strength * u_maxBlur, 0.0, u_maxBlur);
-    vec3 sharp = textureLod(u_src, v_uv, 0.0).rgb;
-    vec3 blur = texture(u_blur, v_uv).rgb;
+    vec3 sharp = Finite(textureLod(u_src, v_uv, 0.0).rgb);
+    vec3 blur = Finite(texture(u_blur, v_uv).rgb);
     o_color = vec4(mix(sharp, blur, smoothstep(0.4, 1.5, coc)), 1.0);
 }
 )GLSL";
@@ -2413,7 +2811,7 @@ uniform float u_maxPx;
 void main()
 {
     float d = textureLod(u_depth, v_uv, 0.0).r;
-    vec3 c = textureLod(u_src, v_uv, 0.0).rgb;
+    vec3 c = Finite(textureLod(u_src, v_uv, 0.0).rgb);
     vec4 prev = u_reproj * vec4(v_uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
     if (prev.w <= 1e-6) {
         o_color = vec4(c, 1.0);
@@ -2438,7 +2836,7 @@ void main()
         vec2 uv = v_uv + vel * t;
         float sz = LinearZ(textureLod(u_depth, uv, 0.0).r);
         float w = (sz < 2.5 && z > 4.0) ? 0.0 : 1.0;  // keep the bike out of the background's streaks
-        sum += textureLod(u_src, uv, 0.0).rgb * w;
+        sum += Finite(textureLod(u_src, uv, 0.0).rgb) * w;
         total += w;
     }
     o_color = vec4(sum / total, 1.0);
@@ -2461,9 +2859,9 @@ uniform float u_aspect;
 
 void main()
 {
-    vec3 c = textureLod(u_src, v_uv, 0.0).rgb;
-    c += texture(u_bloom, v_uv).rgb * u_bloomAmount;
-    c += texture(u_rays, v_uv).rgb * u_raysTint * u_raysAmount;
+    vec3 c = Finite(textureLod(u_src, v_uv, 0.0).rgb);
+    c += Finite(texture(u_bloom, v_uv).rgb) * u_bloomAmount;
+    c += Finite(texture(u_rays, v_uv).rgb) * u_raysTint * u_raysAmount;
     c *= u_exposure;
     c = max(mix(vec3(Luma(c)), c, 1.0 + u_saturation), 0.0);
     vec3 g = pow(min(c, vec3(1.0)), vec3(1.0 / 2.2));

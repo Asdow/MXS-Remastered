@@ -40,6 +40,7 @@
 #include "config.h"
 #include "dab.h"
 #include "gamertags.h"
+#include "standings.h"
 #include "hooks.h"
 #include "lobby_wheels.h"
 #include "log.h"
@@ -50,6 +51,7 @@
 #include "postfx_shaders.h"
 #include "replay.h"
 #include "thunder.h"
+#include "tilled.h"
 #include "timeofday.h"
 
 namespace mxcam {
@@ -71,6 +73,7 @@ constexpr GLenum kFramebufferComplete       = 0x8CD5;
 constexpr GLenum kRgba16f                   = 0x881A;
 constexpr GLenum kRg8                       = 0x822B;
 constexpr GLenum kRg                        = 0x8227;
+constexpr GLenum kRg32f                     = 0x8230;  // (tilled dirt: its rows' distances reach across a whole track)
 constexpr GLenum kR32f                      = 0x822E;
 constexpr GLenum kRed                       = 0x1903;
 constexpr GLenum kHalfFloat                 = 0x140B;
@@ -147,6 +150,7 @@ struct GLApi {
     decltype(&::glTexParameteri)       TexParameteri;
     decltype(&::glTexParameterf)       TexParameterf;
     decltype(&::glTexImage2D)          TexImage2D;
+    decltype(&::glTexSubImage2D)       TexSubImage2D;
     decltype(&::glPixelStorei)         PixelStorei;
     decltype(&::glDrawArrays)          DrawArrays;
     decltype(&::glReadBuffer)          ReadBuffer;
@@ -247,6 +251,7 @@ bool LoadGL()
     MXCAM_LOAD(TexParameteri, "glTexParameteri");
     MXCAM_LOAD(TexParameterf, "glTexParameterf");
     MXCAM_LOAD(TexImage2D, "glTexImage2D");
+    MXCAM_LOAD(TexSubImage2D, "glTexSubImage2D");
     MXCAM_LOAD(PixelStorei, "glPixelStorei");
     MXCAM_LOAD(DrawArrays, "glDrawArrays");
     MXCAM_LOAD(ReadBuffer, "glReadBuffer");
@@ -323,7 +328,7 @@ void DrainErrors()
 // ===========================================================================
 // Saved GL state
 // ===========================================================================
-constexpr int kUnits = 13;  // texture units the passes use
+constexpr int kUnits = 16;  // texture units the passes use
 
 struct SavedState {
     GLint     program = 0, vao = 0, arrayBuffer = 0, activeTexture = 0, readFb = 0, drawFb = 0, readBuffer0 = 0;
@@ -506,6 +511,9 @@ struct Resources {
     SampleRead sampleReads[kSampleReads];
     int        sampleNext = 0;                     // the slot the next read goes in
     GLuint  shadowFbo = 0, shadowMap = 0;          // depth seen from the sun
+    GLuint  till = 0;                              // tilled dirt's rows (tilled.h: across, how surely)
+    GLuint  textured[2] = {}, texturedFrag[2] = {}; // Dirt texture woodchip, rocky: their detail and fragments (made when chosen)
+    unsigned tillGeneration = 0;                   // (the map it was cleared for)
     Target  marks;                                 // tire marks: the map of the ground around you (TireMarks)
     bool    marksCleared = false;
     int     shadowSize = 0;
@@ -527,6 +535,10 @@ struct Resources {
     Program snow;                                  // the snowfall (DrawSnowfall)
     GLuint  snowVao = 0;
     bool    snowTried = false;
+    Program leafFall;                              // autumn: the falling leaves (DrawLeafFall)
+    GLuint  leafVao = 0;
+    bool    leafTried = false;
+    GLuint  leafTex = 0;                           // autumn: the leaf litter on the ground (MakeLeafTexture)
     Program rain;                                  // the rainfall (DrawRainfall; its vertex array is snowVao's kind)
     GLuint  rainVao = 0;
     bool    rainTried = false;
@@ -747,6 +759,224 @@ double ValueNoise(double u, double v, int period, uint32_t seed)
     return (a + (b - a) * fx) + ((c + (d - c) * fx) - (a + (b - a) * fx)) * fy;
 }
 
+// A detail texture from its heights and tones (n x n, tiling): RGBA, the normal (x, y), the height and the tone,
+// all centred on 0.5 (heights brought to 0..1 first).
+std::vector<uint8_t> DetailRgba(std::vector<double> height, const std::vector<double>& tone, int n)
+{
+    double lo = 1e9, hi = -1e9, mean = 0;
+    for (double h : height) {
+        lo = std::fmin(lo, h);
+        hi = std::fmax(hi, h);
+    }
+    for (double& h : height) {
+        h = (h - lo) / std::fmax(hi - lo, 1e-9);
+        mean += h;
+    }
+    mean /= static_cast<double>(height.size());
+
+    std::vector<uint8_t> rgba(height.size() * 4);
+    const auto H = [&](int x, int y) { return height[static_cast<size_t>(((y % n) + n) % n) * n + ((x % n) + n) % n]; };
+    const auto Byte = [](double v) { return static_cast<uint8_t>(Clamp(v, 0.0, 1.0) * 255.0 + 0.5); };
+    for (int y = 0; y < n; ++y) {
+        for (int x = 0; x < n; ++x) {
+            const double strength = 6.0;
+            const Vec3 normal = Normalize(Vec3{ -(H(x + 1, y) - H(x - 1, y)) * strength, -(H(x, y + 1) - H(x, y - 1)) * strength, 1.0 });
+            uint8_t* out = &rgba[(static_cast<size_t>(y) * n + x) * 4];
+            out[0] = Byte(normal.x * 0.5 + 0.5);
+            out[1] = Byte(normal.y * 0.5 + 0.5);
+            out[2] = Byte(H(x, y) - mean + 0.5);
+            out[3] = Byte(tone[static_cast<size_t>(y) * n + x]);
+        }
+    }
+    return rgba;
+}
+
+// ---- Dirt texture: woodchip and rocky (Config::dirtTexture) ---------------------------------------
+// Each a detail texture like the dirt's (its bumps, tones) and its fragments' (u_detailFrag: RG, how much of
+// a texel is a fragment and its tone times that), drawn with the same 256 texels to a tile as the dirt's:
+// about 2 mm a texel at the dirt's scale, half a millimetre at its fine one, 7 mm at Hardpack's clods'.
+
+// A convex polygon round (0, 0): its edges' outward normals and distances.
+struct Shard {
+    int    sides = 0;
+    double nx[9] = {}, ny[9] = {}, d[9] = {};
+    double reach = 0;
+};
+template <class Random>
+Shard MakeShard(double radius, int sides, Random& random)
+{
+    Shard s;
+    s.sides = sides;
+    double vx[9], vy[9];
+    const double base = random() * 6.283185307179586, step = 6.283185307179586 / sides;
+    for (int i = 0; i < sides; ++i) {
+        const double a = base + step * (i + (random() - 0.5) * 0.6), r = radius * (0.65 + 0.35 * random());
+        vx[i] = std::cos(a) * r;
+        vy[i] = std::sin(a) * r;
+        s.reach = std::fmax(s.reach, r);
+    }
+    for (int i = 0; i < sides; ++i) {
+        const int j = (i + 1) % sides;
+        double ex = vx[j] - vx[i], ey = vy[j] - vy[i];
+        const double l = std::sqrt(ex * ex + ey * ey);
+        if (l < 1e-9) {
+            ex = 1;
+            ey = 0;
+        } else {
+            ex /= l;
+            ey /= l;
+        }
+        s.nx[i] = ey;  // (counter-clockwise: the outside is to the right of each edge)
+        s.ny[i] = -ex;
+        s.d[i] = vx[i] * s.nx[i] + vy[i] * s.ny[i];
+    }
+    return s;
+}
+double ShardDistance(const Shard& s, double x, double y)
+{
+    double d = -1e9;
+    for (int i = 0; i < s.sides; ++i)
+        d = std::fmax(d, x * s.nx[i] + y * s.ny[i] - s.d[i]);
+    return d;
+}
+
+struct FragField {
+    int n;
+    std::vector<double> height, tone, cover, fragTone;
+    explicit FragField(int size) : n(size), height(size_t(size) * size), tone(size_t(size) * size), cover(size_t(size) * size), fragTone(size_t(size) * size) {}
+    size_t At(int x, int y) const { return static_cast<size_t>(((y % n) + n) % n) * n + ((x % n) + n) % n; }
+    // A fragment at (cx, cy): wherever its height (from shape: < 0 inside, in texels) stands over what's there.
+    template <class Shape, class Rise>
+    void Lay(double cx, double cy, double reach, Shape shape, Rise rise, double fragmentTone)
+    {
+        const int r = static_cast<int>(std::ceil(reach)) + 1;
+        for (int dy = -r; dy <= r; ++dy)
+            for (int dx = -r; dx <= r; ++dx) {
+                const int px = static_cast<int>(std::floor(cx)) + dx, py = static_cast<int>(std::floor(cy)) + dy;
+                const double ex = px + 0.5 - cx, ey = py + 0.5 - cy;
+                const double inside = shape(ex, ey);
+                if (inside >= 0)
+                    continue;
+                const double h = rise(ex, ey, -inside);
+                const size_t i = At(px, py);
+                if (h <= height[i])
+                    continue;
+                height[i] = h;
+                cover[i] = 1.0;
+                fragTone[i] = fragmentTone;
+            }
+    }
+    std::vector<uint8_t> Fragments() const
+    {
+        std::vector<uint8_t> rg(cover.size() * 2);
+        for (size_t i = 0; i < cover.size(); ++i) {
+            rg[i * 2] = static_cast<uint8_t>(Clamp(cover[i], 0.0, 1.0) * 255.0 + 0.5);
+            rg[i * 2 + 1] = static_cast<uint8_t>(Clamp(fragTone[i] * cover[i], 0.0, 1.0) * 255.0 + 0.5);
+        }
+        return rg;
+    }
+};
+
+double Fbm(double u, double v, int octaves, int first, uint32_t seed)
+{
+    double sum = 0, amplitude = 0.5, total = 0;
+    for (int o = 0; o < octaves; ++o) {
+        const int period = first << o;
+        sum += amplitude * ValueNoise(u * period, v * period, period, seed * (o + 1));
+        total += amplitude;
+        amplitude *= 0.55;
+    }
+    return sum / total;
+}
+
+// Woodchip / mulch: a mat of shredded bark - thin fibres and splinters, a few millimetres wide and a few
+// centimetres long, slightly bent, lying every way and piled on one another over dark clumps, hardly any
+// soil showing; most of it dark brown, every fifth or so strand a bright reddish sliver (the user's pictures).
+std::vector<uint8_t> MakeWoodchipTexture(int n, std::vector<uint8_t>& fragments)
+{
+    FragField f(n);
+    for (int y = 0; y < n; ++y)
+        for (int x = 0; x < n; ++x) {
+            const double u = double(x) / n, v = double(y) / n;
+            const double fbm = Fbm(u, v, 5, 8, 0x51A7U), lumps = ValueNoise(u * 24, v * 24, 24, 0xC0DEU);
+            f.height[size_t(y) * n + x] = fbm * 0.3 + lumps * 0.35;  // (clumpy: lumps a few centimetres across)
+            f.tone[size_t(y) * n + x] = 0.2 + (lumps - 0.5) * 0.3 + (fbm - 0.5) * 0.25;  // (the gaps deep and dark)
+        }
+    uint32_t seed = 4242;
+    auto random = [&seed]() { seed = Hash(seed + 0x9E3779B9U); return (seed & 0xFFFFFF) / 16777215.0; };
+    // Small bark bits and clumps under the fibres.
+    for (int p = 0; p < 300; ++p) {
+        const double cx = random() * n, cy = random() * n, radius = 1.5 + random() * 2.5, lift = 0.2 + random() * 0.2;
+        const Shard s = MakeShard(radius, 5 + static_cast<int>(random() * 3), random);
+        const double tone = random() * 0.35;
+        f.Lay(cx, cy, s.reach, [&s](double x, double y) { return ShardDistance(s, x, y); },
+              [lift](double, double, double in) { return 0.3 + lift * std::fmin(in / 1.0, 1.0); }, tone);
+    }
+    // The fibres: thin, tapering at both ends, bent a little, each laid over what's there a little higher.
+    for (int p = 0; p < 1200; ++p) {
+        const double cx = random() * n, cy = random() * n, angle = random() * 6.283185307179586;
+        const bool sliver = random() < 0.2;
+        const double length = 8.0 + random() * random() * 32.0, width = sliver ? 1.4 + random() * 2.0 : 0.8 + random() * 1.8;
+        const double bend = (random() - 0.5) * 0.3 * length, ux = std::cos(angle), uy = std::sin(angle);
+        const double lift = 0.1 + random() * 0.12, base = 0.3 + random() * 0.35;
+        const double tone = sliver ? 0.85 + random() * 0.15 : random() * 0.35;
+        f.Lay(cx, cy, 0.5 * length + width + std::fabs(bend),
+              [=](double x, double y) {
+                  const double a = x * ux + y * uy, t = a / (0.5 * length);
+                  const double b = -x * uy + y * ux - bend * t * t;
+                  return std::fmax(std::fabs(a) - 0.5 * length, std::fabs(b) - 0.5 * width * (1.0 - 0.7 * t * t));
+              },
+              [=](double, double, double in) { return base + lift * std::fmin(in / 0.5, 1.0); }, tone);
+    }
+    fragments = f.Fragments();
+    return DetailRgba(f.height, f.tone, n);
+}
+
+// Rocky dirt: brown soil, its fine grit flecked light and dark, with stones scattered well apart over it -
+// small pebbles and fewer, bigger stones (none large) - rounded-angular, their corners worn, each a grey of
+// its own (the user's pictures: the soil is most of it).
+std::vector<uint8_t> MakeRockyTexture(int n, std::vector<uint8_t>& fragments)
+{
+    FragField f(n);
+    for (int y = 0; y < n; ++y)
+        for (int x = 0; x < n; ++x) {
+            const double u = double(x) / n, v = double(y) / n;
+            const double fbm = Fbm(u, v, 5, 8, 0x6A7EU), dust = ValueNoise(u * 128, v * 128, 128, 0xD057U);
+            f.height[size_t(y) * n + x] = fbm * 0.3;
+            f.tone[size_t(y) * n + x] = 0.5 + (dust - 0.5) * 0.3 + (fbm - 0.5) * 0.3;
+        }
+    uint32_t seed = 777;
+    auto random = [&seed]() { seed = Hash(seed + 0x9E3779B9U); return (seed & 0xFFFFFF) / 16777215.0; };
+    // The soil's grit: tiny grains, light and dark - its own, not stones.
+    for (int p = 0; p < 6000; ++p) {
+        const int x = static_cast<int>(random() * n), y = static_cast<int>(random() * n);
+        const size_t i = f.At(x, y);
+        f.tone[i] = random() < 0.5 ? 0.82 + random() * 0.18 : 0.08 + random() * 0.22;
+        f.height[i] += 0.03 + random() * 0.04;
+    }
+    // Stones: rounded-angular (a polygon, its top rising over a good part of its width: worn corners).
+    const auto Stone = [&](double radius, double lift, double rounding) {
+        const double cx = random() * n, cy = random() * n;
+        const Shard s = MakeShard(radius, 6 + static_cast<int>(random() * 3), random);
+        const double tx = (random() - 0.5) * 0.05, ty = (random() - 0.5) * 0.05, tone = random();
+        const double worn = std::fmax(1.0, radius * rounding);
+        f.Lay(cx, cy, s.reach, [&s](double x, double y) { return ShardDistance(s, x, y); },
+              [=](double x, double y, double in) {
+                  const double t = std::fmin(in / worn, 1.0);
+                  return 0.2 + lift * std::sqrt(t * (2.0 - t)) + tx * x + ty * y;  // (a rounded shoulder)
+              },
+              tone);
+    };
+    // (Spread well apart, and none big: at Hardpack's clod scale every one is drawn nearly four times the
+    // size, so a stone here of 6 texels is a 10 cm one there.)
+    for (int p = 0; p < 240; ++p)  // small pebbles (fine gravel through the soil)
+        Stone(1.0 + random() * 1.8, 0.1 + random() * 0.15, 0.6);
+    for (int p = 0; p < 22; ++p)   // stones
+        Stone(3.5 + random() * 3.0, 0.3 + random() * 0.2, 0.45);
+    fragments = f.Fragments();
+    return DetailRgba(f.height, f.tone, n);
+}
+
 // RGBA: the detail's normal (x, y), its height, and an albedo variation; all centred on 0.5.
 std::vector<uint8_t> MakeDetailTexture(int n)
 {
@@ -791,32 +1021,7 @@ std::vector<uint8_t> MakeDetailTexture(int n)
             }
         }
     }
-    double lo = 1e9, hi = -1e9, mean = 0;
-    for (double h : height) {
-        lo = std::fmin(lo, h);
-        hi = std::fmax(hi, h);
-    }
-    for (double& h : height) {
-        h = (h - lo) / std::fmax(hi - lo, 1e-9);
-        mean += h;
-    }
-    mean /= static_cast<double>(height.size());
-
-    std::vector<uint8_t> rgba(height.size() * 4);
-    const auto H = [&](int x, int y) { return height[static_cast<size_t>(((y % n) + n) % n) * n + ((x % n) + n) % n]; };
-    const auto Byte = [](double v) { return static_cast<uint8_t>(Clamp(v, 0.0, 1.0) * 255.0 + 0.5); };
-    for (int y = 0; y < n; ++y) {
-        for (int x = 0; x < n; ++x) {
-            const double strength = 6.0;
-            const Vec3 normal = Normalize(Vec3{ -(H(x + 1, y) - H(x - 1, y)) * strength, -(H(x, y + 1) - H(x, y - 1)) * strength, 1.0 });
-            uint8_t* out = &rgba[(static_cast<size_t>(y) * n + x) * 4];
-            out[0] = Byte(normal.x * 0.5 + 0.5);
-            out[1] = Byte(normal.y * 0.5 + 0.5);
-            out[2] = Byte(H(x, y) - mean + 0.5);
-            out[3] = Byte(tone[static_cast<size_t>(y) * n + x]);
-        }
-    }
-    return rgba;
+    return DetailRgba(height, tone, n);
 }
 
 // RGBA: fresh snow's clumps - its normal (x, y), its height, unused; tiling. Soft mounds of many
@@ -904,6 +1109,143 @@ bool CreateDetailTexture()
     g_gl.PixelStorei(GL_UNPACK_SKIP_ROWS, skipRows);
     g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, rowLength);
     g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    return true;
+}
+
+// Dirt texture woodchip (which 0) or rocky (1): its detail and fragment textures, made the first time
+// they're wanted (a few milliseconds, once).
+bool MakeTexturedDirt(int which)
+{
+    if (g_res.textured[which])
+        return true;
+    std::vector<uint8_t> fragments;
+    const std::vector<uint8_t> pixels = which == 0 ? MakeWoodchipTexture(kDetailSize, fragments) : MakeRockyTexture(kDetailSize, fragments);
+    GLint alignment = 4, rowLength = 0, skipRows = 0, skipPixels = 0;
+    g_gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+    g_gl.GetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLength);
+    g_gl.GetIntegerv(GL_UNPACK_SKIP_ROWS, &skipRows);
+    g_gl.GetIntegerv(GL_UNPACK_SKIP_PIXELS, &skipPixels);
+    g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    g_gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    g_gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    for (int part = 0; part < 2; ++part) {
+        GLuint& tex = part == 0 ? g_res.textured[which] : g_res.texturedFrag[which];
+        g_gl.GenTextures(1, &tex);
+        g_gl.BindTexture(GL_TEXTURE_2D, tex);
+        if (part == 0)
+            g_gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kDetailSize, kDetailSize, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        else
+            g_gl.TexImage2D(GL_TEXTURE_2D, 0, kRg8, kDetailSize, kDetailSize, 0, kRg, GL_UNSIGNED_BYTE, fragments.data());
+        g_gl.GenerateMipmap(GL_TEXTURE_2D);
+        g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        DrainErrors();
+        g_gl.TexParameterf(GL_TEXTURE_2D, kTextureMaxAnisotropy, 8.0f);
+        DrainErrors();
+    }
+    g_gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, skipPixels);
+    g_gl.PixelStorei(GL_UNPACK_SKIP_ROWS, skipRows);
+    g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, rowLength);
+    g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    Log("postfx: dirt texture %s made", which == 0 ? "woodchip" : "rocky");
+    return true;
+}
+
+// ---- WEATHER autumn: the leaf litter --------------------------------------------------------------------
+// A maple leaf's outline in its own square (-1..1, the stem at -y, the tip at +y): > 0 inside (the shaders'
+// LeafShape, the same).
+double LeafOutline(double x, double y, double jag)
+{
+    const double px = x, py = y + 0.1;
+    const double a = std::atan2(px, py);
+    const auto Lobe = [](double t, double width) { return std::pow(std::fmax(0.0, 1.0 - t / width), 1.1); };
+    double r = 0.36 + 0.52 * Lobe(std::fabs(a), 0.7) + 0.47 * Lobe(std::fabs(std::fabs(a) - 1.2), 0.62) +
+               0.26 * Lobe(std::fabs(std::fabs(a) - 2.2), 0.55) + (0.02 + 0.03 * jag) * std::fabs(std::sin(a * 22.0));
+    const double leaf = r - std::sqrt(px * px + py * py);
+    const double stem = std::fmin(0.035 - std::fabs(x), std::fmin(y + 1.0, -0.1 - y));
+    return std::fmax(leaf, stem);
+}
+
+// The leaf litter (tiling; a metre a tile at kPatternLeaves): RGBA, all times how much of the texel is
+// a leaf (so far off, where texels blend, leaves fade rather than change): r how much is a leaf, g its
+// colour (0..1: LeafColour), b its shade (its midrib darker, lighter toward the edge it curls up at, each
+// leaf a little lighter or darker), a its own number (0..1: the slider shows those under it).
+std::vector<uint8_t> MakeLeafTexture(int n)
+{
+    std::vector<double> cover(size_t(n) * n, 0.0), colour(cover.size(), 0.0), shade(cover.size(), 0.0), rank(cover.size(), 0.0);
+    uint32_t seed = 9001;
+    auto random = [&seed]() { seed = Hash(seed + 0x9E3779B9U); return (seed & 0xFFFFFF) / 16777215.0; };
+    for (int k = 0; k < 70; ++k) {  // (scattered: a leaf every 15 cm or so, most of the ground between them)
+        const double cx = random() * n, cy = random() * n, angle = random() * 6.283185307179586;
+        const double half = 11.0 + random() * 9.0;  // texels: a maple leaf 8 to 15 cm across
+        const double lobed = random();
+        const double tone = random(), number = random(), bright = 0.42 + random() * 0.2, curl = (random() - 0.5) * 0.35;
+        const double ux = std::cos(angle), uy = std::sin(angle);
+        const int reach = static_cast<int>(std::ceil(half)) + 2;
+        for (int dy = -reach; dy <= reach; ++dy)
+            for (int dx = -reach; dx <= reach; ++dx) {
+                const int px = static_cast<int>(std::floor(cx)) + dx, py = static_cast<int>(std::floor(cy)) + dy;
+                const double ex = px + 0.5 - cx, ey = py + 0.5 - cy;
+                const double lx = (ex * ux + ey * uy) / half, ly = (-ex * uy + ey * ux) / half;  // (x across, y along)
+                const double inside = LeafOutline(lx, ly, lobed) * half;  // (texels)
+                const double c = Clamp(inside + 0.5, 0.0, 1.0);
+                if (c <= 0.0)
+                    continue;
+                const size_t i = static_cast<size_t>(((py % n) + n) % n) * n + ((px % n) + n) % n;
+                const double vein = 1.0 - 0.3 * (1.0 - Clamp(std::fabs(lx) / 0.07, 0.0, 1.0));
+                const double s = Clamp((bright + curl * lx) * vein, 0.0, 1.0);
+                // (Over what's there: the later leaf on top.)
+                const double keep = 1.0 - c;
+                colour[i] = tone * c + colour[i] * keep;
+                shade[i] = s * c + shade[i] * keep;
+                rank[i] = number * c + rank[i] * keep;
+                cover[i] = c + cover[i] * keep;
+            }
+    }
+    std::vector<uint8_t> rgba(cover.size() * 4);
+    const auto Byte = [](double v) { return static_cast<uint8_t>(Clamp(v, 0.0, 1.0) * 255.0 + 0.5); };
+    for (size_t i = 0; i < cover.size(); ++i) {
+        rgba[i * 4] = Byte(cover[i]);
+        rgba[i * 4 + 1] = Byte(colour[i]);
+        rgba[i * 4 + 2] = Byte(shade[i]);
+        rgba[i * 4 + 3] = Byte(rank[i]);
+    }
+    return rgba;
+}
+
+bool MakeLeafLitter()
+{
+    if (g_res.leafTex)
+        return true;
+    const std::vector<uint8_t> pixels = MakeLeafTexture(kDetailSize);
+    GLint alignment = 4, rowLength = 0, skipRows = 0, skipPixels = 0;
+    g_gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+    g_gl.GetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLength);
+    g_gl.GetIntegerv(GL_UNPACK_SKIP_ROWS, &skipRows);
+    g_gl.GetIntegerv(GL_UNPACK_SKIP_PIXELS, &skipPixels);
+    g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    g_gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    g_gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    g_gl.GenTextures(1, &g_res.leafTex);
+    g_gl.BindTexture(GL_TEXTURE_2D, g_res.leafTex);
+    g_gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kDetailSize, kDetailSize, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    g_gl.GenerateMipmap(GL_TEXTURE_2D);
+    g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    DrainErrors();
+    g_gl.TexParameterf(GL_TEXTURE_2D, kTextureMaxAnisotropy, 8.0f);
+    DrainErrors();
+    g_gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, skipPixels);
+    g_gl.PixelStorei(GL_UNPACK_SKIP_ROWS, skipRows);
+    g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, rowLength);
+    g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    Log("postfx: autumn leaf litter made");
     return true;
 }
 
@@ -1317,6 +1659,11 @@ timeofday::Sky CurrentSky()
 bool DirtColorOn(const Config& cfg) { return std::fabs(cfg.dirtColor - 1.0) > 0.005; }
 // The dirt recoloured at all: its colour's strength or its shade (Config::dirtColor, dirtShade).
 bool DirtRecolorOn(const Config& cfg) { return DirtColorOn(cfg) || cfg.dirtShade != 0; }
+// Tilled dirt (Config::tilledDirt).
+bool TilledOn(const Config& cfg) { return cfg.shaders && cfg.tilledDirt; }
+// Anything told apart as dirt (not sand, not grass): it needs the light's colour on the ground.
+bool DirtOnlyOn(const Config& cfg) { return DirtRecolorOn(cfg) || TilledOn(cfg); }
+void UploadTilled(int unit);  // (below, with the rest of tilled dirt)
 float g_dirtLight[3] = { 1.0f, 1.0f, 1.0f };  // takes the light's colour out of the ground's (NoteGroundLightColor)
 
 // What lights the scene: the game's sun, or ours when the time of day turns it.
@@ -1695,6 +2042,11 @@ struct OwnRider {
     bool   haveJoints = false;     // this frame: where its arms and legs join the body (world), left
     Vec3   shoulder[2], hip[2];    // and right, from the limb bones (see FindJoints)
     Vec3   inEye;                  // position in the game camera's eye space (the raw view's)
+    // Third person: where the game's chase camera keeps your rider in its view (eye space, learnt).
+    // The camera follows you, so you stay about there; another rider only passes through it.
+    Vec3   chaseSpot;
+    double chaseWeight = 0;        // s of agreeing frames behind chaseSpot (0: not known)
+    double chaseOff = 0;           // s yours has been away from it
 };
 OwnRider g_rider;
 void PartWorld(const SkeletonRecord& rec, const double world[16], int b, double out[16]);
@@ -1829,7 +2181,11 @@ void FindOwnRider(double dt)
     // needn't be (someone between the camera and you, or close behind you, took your wheels, tire
     // marks and dirt): there your rider is followed from frame to frame, and found again as the one
     // the camera looks at (the chase camera follows you), not the nearest.
-    if (bestDistance > 1.4) {
+    // (Already in third person, a rider passing right by the camera isn't taken for you either: only a
+    // rider staying at the camera a moment - you, in first person again - is.)
+    static double nearTime = 0;
+    nearTime = bestDistance <= 1.4 ? nearTime + dt : 0.0;
+    if (bestDistance > 1.4 || (g_thirdPerson && r.haveLast && nearTime < 0.3)) {
         int pick = -1;
         if (r.haveLast) {
             const Vec3 expected = r.last + r.velocity * dt;
@@ -1843,6 +2199,26 @@ void FindOwnRider(double dt)
                     pick = static_cast<int>(i);
                 }
             }
+        }
+        // The chase camera's spot: the rider there is you. Followed from frame to frame alone, a rider
+        // passing close by (or a lost frame) took over, and the look keys then swung the camera round
+        // that rider's bike. So: if the rider followed has left the spot and another is in it, that one.
+        // (A camera change - another view, a respawn - moves the spot: it's learnt again.)
+        if (r.chaseWeight > 0.5) {
+            int atSpot = -1;
+            double spotNearest = 1.0 * g_unitsPerMetre;
+            for (size_t i = 0; i < g_skeletons.size(); ++i) {
+                if (!g_skeletons[i].rider)
+                    continue;
+                const double d = Length(TransformPoint(g_frame.raw, centroids[i]) - r.chaseSpot);
+                if (d < spotNearest) {
+                    spotNearest = d;
+                    atSpot = static_cast<int>(i);
+                }
+            }
+            const double pickOff = pick >= 0 ? Length(TransformPoint(g_frame.raw, centroids[pick]) - r.chaseSpot) : 1e9;
+            if (atSpot >= 0 && atSpot != pick && pickOff > 2.5 * g_unitsPerMetre)
+                pick = atSpot;
         }
         if (pick < 0) {
             const Vec3 ahead = Normalize(EyeToWorld(g_frame.raw, Vec3{ 0, 0, -1 }));
@@ -1914,7 +2290,28 @@ void FindOwnRider(double dt)
     r.last = position;
     r.haveLast = true;
     r.position = position;
-    r.inEye = TransformPoint(g_frame.raw, position);
+    {
+        const Vec3 inEye = TransformPoint(g_frame.raw, position);
+        // Learn the chase camera's spot (third person only). A sudden jump of yours in the view, with
+        // you moving smoothly in the world, is the camera changing: start the spot over.
+        if (!g_thirdPerson || r.nearestBone <= 1.4) {
+            r.chaseWeight = 0;
+        } else if (r.chaseWeight > 0 && Length(inEye - r.inEye) > 1.5 * g_unitsPerMetre && Length(r.moved) < 1.0 * g_unitsPerMetre) {
+            r.chaseWeight = 0;
+        } else if (r.chaseWeight <= 0) {
+            r.chaseSpot = inEye;
+            r.chaseWeight = 1e-3;
+        } else if (Length(inEye - r.chaseSpot) < 2.5 * g_unitsPerMetre) {
+            // (Slowly: the chase camera lags in turns and on jumps; the spot is its usual place.)
+            r.chaseSpot = r.chaseSpot + (inEye - r.chaseSpot) * (1.0 - std::exp(-dt * 0.5));
+            r.chaseWeight += dt;
+            r.chaseOff = 0;
+        } else if ((r.chaseOff += dt) > 2.0) {
+            r.chaseWeight = 0;  // (off it for two seconds with nobody else in it: the camera has changed)
+            r.chaseOff = 0;
+        }
+        r.inEye = inEye;
+    }
     // First person: the camera is at your rider's head (its nearest bone ~0.7 m away); third
     // person: metres behind. Hysteresis, so it never flips back and forth.
     if (r.nearestBone > 2.0)
@@ -3934,8 +4331,15 @@ bool FillTerrainFromDepth()
     if (!Invert(P, invP))
         return false;
 
-    GLint packBuffer = 0;
-    g_gl.GetIntegerv(kPixelPackBufferBinding, &packBuffer);
+    // (Each question to the driver - a state asked for, an error looked for - has the game's thread wait for
+    // it to catch up: on a PC whose frame rate the processor sets, that alone cost frames. The game's pack
+    // buffer is asked for once a hundred reads, the errors only for the first few reads: enough to tell
+    // a driver that can't do this.)
+    static GLint packBuffer = 0;
+    static int reads = 0;
+    const bool checking = reads < 4;
+    if (reads++ % 100 == 0)
+        g_gl.GetIntegerv(kPixelPackBufferBinding, &packBuffer);
     const bool later = CanReadLater();
     bool placed = later && TakeFinishedReads();
 
@@ -3954,7 +4358,8 @@ bool FillTerrainFromDepth()
     }
     if (!later || slot) {
         g_gl.BindFramebuffer(kReadFramebuffer, g_res.terrainFbo);
-        DrainErrors();  // the read below is checked: nothing of its own counted beforehand
+        if (checking)
+            DrainErrors();  // the read below is checked: nothing of its own counted beforehand
         g_gl.BindFramebuffer(kDrawFramebuffer, g_res.sampleFbo);
         g_gl.BlitFramebuffer(0, 0, g_res.width, g_res.height, 0, 0, kSampleWidth, kSampleHeight,
                              GL_DEPTH_BUFFER_BIT, GL_NEAREST);
@@ -3966,7 +4371,7 @@ bool FillTerrainFromDepth()
             g_gl.BindBuffer(kPixelPackBuffer, 0);
             g_gl.ReadPixels(0, 0, kSampleWidth, kSampleHeight, GL_DEPTH_COMPONENT, GL_FLOAT, g_sample.data());
         }
-        if (g_gl.GetError() != GL_NO_ERROR) {
+        if (checking && g_gl.GetError() != GL_NO_ERROR) {
             g_gl.BindBuffer(kPixelPackBuffer, packBuffer);
             g_res.sampleFailed = true;
             Log("postfx: the ground can't be read from what the game drew of the terrain");
@@ -5434,6 +5839,108 @@ void DrawSnowfall(const double V[16], const double P[16], Vec3 eye, Vec3 up, Vec
     g_gl.BindVertexArray(g_res.vao);  // (the fullscreen triangle, for the passes after)
 }
 
+// ---- WEATHER autumn: the leaf fall (Config::leafFall; see shaders::kLeafVertex) -----------------------
+constexpr double kLeafBoxMetres  = 24.0;   // the box of leaves that wraps round the camera
+constexpr int    kLeavesMax      = 2600;   // at 100%: about one in every five cubic metres around you
+constexpr double kLeafFallMetres = 1.0;    // m/s, a leaf's pace (each its own, 0.7 to 1.3 of it)
+constexpr double kLeafWindMetres = 5.0;    // m/s at 100% wind
+constexpr double kLeafMetres     = 0.045;  // a leaf's half length (each 0.7 to 1.3 of it)
+double g_leafDrift[3] = {};                // how far the wind has carried them (wrapped to the box)
+Vec3   g_leafLight{ 1, 1, 1 };             // the light on the leaves this frame (the roost's too)
+
+bool MakeLeafProgram()
+{
+    if (g_res.leafTried)
+        return g_res.leafFall.id != 0;
+    g_res.leafTried = true;
+    std::string error;
+    for (const char* version : { "#version 150\n", "#version 130\n" }) {
+        const GLuint vs = CompileShader(kVertexShader, version, shaders::kLeafVertex, nullptr, error);
+        if (!vs)
+            continue;
+        const GLuint fs = CompileShader(kFragmentShader, version, shaders::kLeafFragment, nullptr, error);
+        if (!fs) {
+            g_gl.DeleteShader(vs);
+            continue;
+        }
+        const GLuint program = g_gl.CreateProgram();
+        g_gl.AttachShader(program, vs);
+        g_gl.AttachShader(program, fs);
+        g_gl.LinkProgram(program);
+        g_gl.DeleteShader(vs);
+        g_gl.DeleteShader(fs);
+        GLint linked = 0;
+        g_gl.GetProgramiv(program, kLinkStatus, &linked);
+        if (!linked) {
+            g_gl.DeleteProgram(program);
+            continue;
+        }
+        g_res.leafFall.id = program;
+        g_gl.GenVertexArrays(1, &g_res.leafVao);  // no attributes: everything comes from gl_VertexID
+        Log("postfx: leaf fall ready (%s)", version[10] == '5' ? "GLSL 150" : "GLSL 130");
+        return true;
+    }
+    LogInfo("the leaf fall couldn't be built (the leaves on the ground still work)", error);
+    return false;
+}
+
+// Into the HDR image after the composite, as the snowfall is. colour: the light on them.
+void DrawLeafFall(const double V[16], const double P[16], Vec3 eye, Vec3 up, Vec3 sun, Vec3 colour, double now, double dt, int h)
+{
+    const Config& cfg = GetConfig();
+    const int leaves = static_cast<int>(kLeavesMax * cfg.leafFall);
+    if (leaves < 1 || !MakeLeafProgram())
+        return;
+    const double u = g_unitsPerMetre, box = kLeafBoxMetres * u;
+    const auto Wrap = [box](double v) { const double m = std::fmod(v, box); return m < 0 ? m + box : m; };
+    Vec3 east = Cross(up, Vec3{ 0, 0, 1 });
+    if (Length(east) < 0.1)
+        east = Cross(up, Vec3{ 1, 0, 0 });
+    east = Normalize(east);
+    const Vec3 north = Normalize(Cross(east, up));
+    const double swing = 0.35 * std::sin(now * 0.05), gust = 0.7 + 0.3 * std::sin(now * 0.6) * std::sin(now * 0.23);
+    const Vec3 wind = (east * std::cos(swing) + north * std::sin(swing)) * (cfg.leafWind * kLeafWindMetres * u * gust);
+    const double step = Clamp(dt, 0.0, 0.25);
+    g_leafDrift[0] = Wrap(g_leafDrift[0] + wind.x * step);
+    g_leafDrift[1] = Wrap(g_leafDrift[1] + wind.y * step);
+    g_leafDrift[2] = Wrap(g_leafDrift[2] + wind.z * step);
+
+    Program& p = g_res.leafFall;
+    g_gl.UseProgram(p.id);
+    g_gl.BindVertexArray(g_res.leafVao);
+    float rotation[9];
+    for (int c = 0; c < 3; ++c)
+        for (int r = 0; r < 3; ++r)
+            rotation[c * 3 + r] = static_cast<float>(V[c * 4 + r]);
+    g_gl.UniformMatrix4fv(p["u_proj"], 1, GL_FALSE, g_m.proj);
+    g_gl.UniformMatrix4fv(p["u_invProj"], 1, GL_FALSE, g_m.invProj);
+    g_gl.UniformMatrix3fv(p["u_viewRot"], 1, GL_FALSE, rotation);
+    Vec(p, "u_camBox", Vec3{ Wrap(eye.x), Wrap(eye.y), Wrap(eye.z) });
+    g_gl.Uniform1f(p["u_box"], static_cast<float>(box));
+    g_gl.Uniform1f(p["u_time"], static_cast<float>(std::fmod(now, 3600.0)));
+    Vec(p, "u_fall", up * (-kLeafFallMetres * u));
+    Vec(p, "u_drift", Vec3{ g_leafDrift[0], g_leafDrift[1], g_leafDrift[2] });
+    Vec(p, "u_sway1", east);
+    Vec(p, "u_sway2", north);
+    Vec(p, "u_light", sun);
+    g_gl.Uniform1f(p["u_size"], static_cast<float>(kLeafMetres * u));
+    g_gl.Uniform1f(p["u_pixel"], static_cast<float>(2.0 / (std::fmax(std::fabs(P[5]), 1e-3) * h)));
+    g_gl.Uniform1f(p["u_metre"], static_cast<float>(u));
+    g_gl.Uniform2f(p["u_texel"], g_m.texel[0], g_m.texel[1]);
+    Vec(p, "u_colour", colour);
+    Bind(p, "u_depth", 0, g_res.depth);
+
+    g_gl.BindFramebuffer(kDrawFramebuffer, g_res.hdr.fbo);
+    g_gl.Viewport(0, 0, g_res.hdr.w, g_res.hdr.h);
+    g_gl.Disable(GL_CULL_FACE);
+    g_gl.Enable(GL_BLEND);
+    g_gl.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);  // (premultiplied; the image's alpha kept)
+    g_gl.BlendEquationSeparate(kFuncAdd, kFuncAdd);
+    g_gl.DrawArrays(GL_TRIANGLES, 0, leaves * 6);
+    g_gl.Disable(GL_BLEND);
+    g_gl.BindVertexArray(g_res.vao);
+}
+
 // ---- WEATHER: the rainfall (Config::rainfall; see shaders::kRainVertex) ----------------------
 constexpr double kRainBoxMetres   = 22.0;    // the box of drops that wraps round the camera
 constexpr int    kRainDropsMax    = 45000;   // at 100%: about four in every cubic metre around you (a downpour)
@@ -5858,6 +6365,7 @@ RoostThrow EmitRoost(Vec3 contact, Vec3 forward, Vec3 velocity, Vec3 accel, bool
 
     // The weather: in the rain wet mud and water, hardly any dust; the snow throws more.
     const bool rain = cfg.weather == kWeatherRain, snow = cfg.weather == kWeatherSnow;
+    const bool autumn = cfg.weather == kWeatherAutumn;  // (leaves and sticks among the clods: Config::leafRoost)
     // Roost dust's slider: about as it was low down, and up to four times as many puffs at 100% (a
     // thick cloud), each thicker and bigger toward the top of it.
     const double dustScale = cfg.roostDust + 3.0 * cfg.roostDust * cfg.roostDust * cfg.roostDust;
@@ -5892,6 +6400,14 @@ RoostThrow EmitRoost(Vec3 contact, Vec3 forward, Vec3 velocity, Vec3 accel, bool
             const double s = RoostRandom();
             b.size0 = (0.008 + 0.057 * s * s * s) * u * (rain ? 1.3 : 1.0);
             b.alpha0 = 1.0;
+            // Autumn: some of them leaves (6 to 12 cm, fluttering down slowly) and sticks (12 to 28 cm).
+            if (autumn && RoostRandom() < cfg.leafRoost) {
+                const bool leaf = RoostRandom() < 0.65;
+                const double s2 = RoostRandom();
+                b.kind = leaf ? 4 : 5;
+                b.size0 = (leaf ? 0.03 + 0.03 * s2 : 0.06 + 0.08 * s2) * u;
+                b.life = leaf ? 4.0 : 2.5;
+            }
         }
         b.size = b.size0;
         g_roost.push_back(b);
@@ -6082,8 +6598,13 @@ void Roost(const double V[16], const double P[16], Vec3 eye, Vec3 up, Vec3 water
             const double h0 = Dot(b.pos, up) - b.ground;
             if (h0 < 0.3 * b.size)
                 b.pos = b.pos + up * (0.3 * b.size - h0);
+        } else if (b.kind == 4) {
+            // An autumn leaf: the air holds it up - it loses its speed quickly and drifts down.
+            b.vel = (b.vel - up * (0.3 * gravity * step)) * std::exp(-step / 0.3);
+            b.pos = b.pos + b.vel * step;
+            dead = dead || Dot(b.pos, up) < b.ground - 0.03 * u;
         } else {
-            b.vel = (b.vel - up * (gravity * step)) * std::exp(-step / (b.kind == 2 ? 1.2 : 2.5));
+            b.vel = (b.vel - up * (gravity * step)) * std::exp(-step / (b.kind == 2 ? 1.2 : b.kind == 5 ? 1.0 : 2.5));
             b.pos = b.pos + b.vel * step;
             dead = dead || Dot(b.pos, up) < b.ground - 0.03 * u;
         }
@@ -6152,6 +6673,7 @@ void Roost(const double V[16], const double P[16], Vec3 eye, Vec3 up, Vec3 water
         g_gl.Uniform3f(p["u_clodShade"], 0.5f, 0.38f, 0.3f);  // (darker and warmer than the ground: the damp dirt under it)
     g_gl.Uniform1f(p["u_dustBright"], snow ? 1.1f : 1.6f);
     Vec(p, "u_water", waterLight);  // (the spray: the light of the grey sky through it)
+    Vec(p, "u_leafLight", g_leafLight);  // (autumn: the leaves and sticks)
     Bind(p, "u_depth", 0, g_res.depth);
     Bind(p, "u_dirt", 1, g_res.roostDirt.tex);
     g_gl.BindFramebuffer(kDrawFramebuffer, g_res.hdr.fbo);
@@ -6769,6 +7291,11 @@ void Render(int w, int h)
     const Vec3 snowTint = tod ? sky.tint : Vec3{ 1.0, 1.0, 1.0 };
     const Vec3 snowFog{ 0.60 * snowTint.x * snowLight, 0.64 * snowTint.y * snowLight, 0.70 * snowTint.z * snowLight };
     const Vec3 flakeColour{ 0.86 * snowTint.x * snowLight, 0.89 * snowTint.y * snowLight, 0.94 * snowTint.z * snowLight };
+    // Autumn: the light on the leaves (a clear day's; the time of day's when it's set).
+    {
+        const double leafLevel = tod ? std::fmax(sky.day, 0.03) * sky.exposure : 1.0;
+        g_leafLight = Vec3{ snowTint.x * leafLevel, snowTint.y * leafLevel, snowTint.z * leafLevel };
+    }
     // Rain: a darker grey, and the drops lit by it.
     const bool rainOn = cfg.weather == kWeatherRain;
     const Vec3 rainFog{ 0.36 * snowTint.x * snowLight, 0.38 * snowTint.y * snowLight, 0.41 * snowTint.z * snowLight };
@@ -6835,8 +7362,28 @@ void Render(int w, int h)
         Bind(p, "u_depth", 1, g_res.depth);
         Bind(p, "u_terrainDepth", 2, g_res.terrainDepth);
         Bind(p, "u_light", 3, g_res.light.tex);
-        Bind(p, "u_detail", 4, g_res.detail);
+        {
+            // The dirt's texture (Config::dirtTexture): woodchip and rocky their own, with their fragments.
+            const int textured = cfg.dirtTexture >= 2 ? cfg.dirtTexture - 2 : -1;
+            const bool made = textured >= 0 && MakeTexturedDirt(textured);
+            Bind(p, "u_detail", 4, made ? g_res.textured[textured] : g_res.detail);
+            Bind(p, "u_detailFrag", 14, made ? g_res.texturedFrag[textured] : 0);
+            g_gl.Uniform1f(p["u_fragOn"], made ? 1.0f : 0.0f);
+            if (textured == 0) {  // mulch: dark brown fibres - bright reddish slivers
+                g_gl.Uniform3f(p["u_fragDark"], 0.36f, 0.25f, 0.19f);
+                g_gl.Uniform3f(p["u_fragLight"], 2.1f, 1.05f, 0.5f);
+            } else {  // stone: dark grey to a light grey-olive (most darker than the soil, as in the pictures)
+                g_gl.Uniform3f(p["u_fragDark"], 0.40f, 0.41f, 0.43f);
+                g_gl.Uniform3f(p["u_fragLight"], 1.12f, 1.10f, 0.98f);
+            }
+        }
         Bind(p, "u_snowPuffs", 8, g_res.snowPuffs);
+        {
+            // Autumn: the leaves on the ground (the litter made the first time it's wanted).
+            const bool leaves = cfg.weather == kWeatherAutumn && cfg.leafAmount > 0.0 && MakeLeafLitter();
+            Bind(p, "u_leafTex", 15, leaves ? g_res.leafTex : 0);
+            g_gl.Uniform1f(p["u_leaves"], leaves ? static_cast<float>(cfg.leafAmount) : 0.0f);
+        }
         Bind(p, "u_skyShot", 9, g_res.skyShot);
         g_gl.Uniform1f(p["u_skyShotOn"], g_frame.skyShot ? 1.0f : 0.0f);
         Bind(p, "u_seeShot", 10, g_res.seeShot);
@@ -6864,6 +7411,7 @@ void Render(int w, int h)
             g_gl.Uniform1f(p["u_dirtShadeLight"], luma > 0.0f ? s[3] : 0.0f);
         }
         g_gl.Uniform3f(p["u_dirtLight"], g_dirtLight[0], g_dirtLight[1], g_dirtLight[2]);
+        g_gl.Uniform1f(p["u_paintYellow"], WantsGroundLightColor() ? static_cast<float>(tilled::PaintYellow()) : -1.0f);
         g_gl.Uniform1f(p["u_shadowMapOn"], shadowMapOn ? 1.0f : 0.0f);
         g_gl.Uniform1f(p["u_shadowView"], static_cast<float>(cfg.shadowView));
         if (shadowMapOn) {
@@ -7035,7 +7583,7 @@ void Render(int w, int h)
         g_gl.Uniform1f(p["u_shadow"], static_cast<float>(shadowAmount));
         g_gl.Uniform1f(p["u_dirt"], static_cast<float>(cfg.dirtDetail));
         g_gl.Uniform1f(p["u_dirtScale"], static_cast<float>(cfg.dirtScale));
-        g_gl.Uniform1f(p["u_ultra"], cfg.ultraGraphics ? 1.0f : 0.0f);
+        g_gl.Uniform1f(p["u_ultra"], cfg.dirtTexture >= 1 ? 1.0f : 0.0f);  // (hardpack, and woodchip and rocky, built on it)
         // The ground's patterns' frequencies (per game unit), in the shader's kPattern* order, and
         // each one's phase at the camera, in double: its whole part and its fraction (see
         // postfx_shaders.h, u_freq). Taken from the wrapped camera, the patterns jumped every 64 units.
@@ -7046,9 +7594,11 @@ void Render(int w, int h)
             // themselves: 18 radians a metre along (4, 3)/5, so 18 / (2 pi 5) of a turn a unit there.)
             const double freqs[] = { 0.6 / ds, 2.6 / ds, 0.16 / ds, 0.012 / ds, 0.0035 / ds, 5.2 / ds,
                                      30.0 / m, 40.0 / m, 0.3 / m, 1.6 / m, 5.0 / m, 0.25 / m, 0.9 / m, 4.0 / m,
-                                     0.14 / m, 0.6 / m, 3.3 / m, 0.45 / m, 0.18 / m, 18.0 / (6.283185307179586 * 5.0) / m };
-            constexpr int kPatterns = 20;
-            static_assert(sizeof freqs / sizeof freqs[0] == kPatterns, "postfx_shaders.h: u_freq[20]");
+                                     0.14 / m, 0.6 / m, 3.3 / m, 0.45 / m, 0.18 / m, 18.0 / (6.283185307179586 * 5.0) / m,
+                                     1.4 / m,    // (tilled dirt's clumps)
+                                     1.0 / m, 1.37 / m };  // (autumn's leaf litter: its two layers)
+            constexpr int kPatterns = 23;
+            static_assert(sizeof freqs / sizeof freqs[0] == kPatterns, "postfx_shaders.h: u_freq[23]");
             static std::string kFreq[kPatterns], kWhole[kPatterns], kFraction[kPatterns];
             if (kFreq[0].empty()) {
                 for (int k = 0; k < kPatterns; ++k) {
@@ -7058,6 +7608,16 @@ void Render(int w, int h)
                 }
             }
             const double at[3] = { eye.x, eye.y, eye.z };
+            {
+                // Autumn's two leaf layers are turned (their repeats off the world's axes): their phase at the
+                // camera along the turned axes (the shader's turnA / turnB), in double, whole part dropped.
+                const auto Frac = [](double v) { return v - std::floor(v); };
+                const double s1 = freqs[21], s2 = freqs[22];
+                const double ax = 0.921 * at[0] - 0.391 * at[2], az = 0.391 * at[0] + 0.921 * at[2];
+                const double bx = 0.602 * at[0] + 0.799 * at[2], bz = -0.799 * at[0] + 0.602 * at[2];
+                g_gl.Uniform2f(p["u_leafPhaseA"], static_cast<float>(Frac(ax * s1)), static_cast<float>(Frac(az * s1)));
+                g_gl.Uniform2f(p["u_leafPhaseB"], static_cast<float>(Frac(bx * s2)), static_cast<float>(Frac(bz * s2)));
+            }
             for (int k = 0; k < kPatterns; ++k) {
                 double whole[3], fraction[3];
                 for (int a = 0; a < 3; ++a) {
@@ -7070,6 +7630,25 @@ void Render(int w, int h)
                                static_cast<float>(whole[2]));
                 g_gl.Uniform3f(p[kFraction[k].c_str()], static_cast<float>(fraction[0]), static_cast<float>(fraction[1]),
                                static_cast<float>(fraction[2]));
+            }
+        }
+        // Tilled dirt: its map over the whole track, placed from the camera (texels; in double here, so the
+        // rows hold still however far from the world's corner).
+        {
+            const double texel = TilledOn(cfg) ? tilled::Texel() : 0.0;
+            if (texel > 0)
+                UploadTilled(13);
+            const bool tillOn = texel > 0 && g_res.till && g_res.tillGeneration == tilled::Generation();
+            Bind(p, "u_tillMap", 13, tillOn ? g_res.till : 0);
+            g_gl.Uniform1f(p["u_till"], tillOn ? 1.0f : 0.0f);
+            if (tillOn) {
+                const Vec3 camera = CameraPosition(V);
+                g_gl.Uniform2f(p["u_tillCam"], static_cast<float>((camera.x + tilled::Offset()) / texel),
+                               static_cast<float>((camera.z + tilled::Offset()) / texel));
+                Vec(p, "u_tillU", WorldToEye(V, Vec3{ 1.0 / texel, 0, 0 }));
+                Vec(p, "u_tillV", WorldToEye(V, Vec3{ 0, 0, 1.0 / texel }));
+                g_gl.Uniform1f(p["u_tillSize"], static_cast<float>(tilled::kSize));
+                g_gl.Uniform1f(p["u_tillTexel"], static_cast<float>(texel));
             }
         }
         g_gl.Uniform1f(p["u_haveTerrain"], g_frame.terrainSnapshot ? 1.0f : 0.0f);
@@ -7117,6 +7696,8 @@ void Render(int w, int h)
     ReportOtherBikes();
     if (snowOn && cfg.snowfall > 0.0 && depthOk)
         DrawSnowfall(V, P, eye, up, flakeColour, now, dt, h);
+    if (cfg.weather == kWeatherAutumn && cfg.leafFall > 0.0 && depthOk)
+        DrawLeafFall(V, P, eye, up, lightWorld, g_leafLight, now, dt, h);
     if (rainOn && depthOk)
         DrawBolt(V, now, h);  // (behind the rain)
     if (rainOn && cfg.rainfall > 0.0 && depthOk) {
@@ -7777,6 +8358,64 @@ void TimerEnd(int slot)
     }
 }
 
+// ---- Tilled dirt (Config::tilledDirt, tilled.h) ---------------------------------------------------
+// Once a frame: your position to the learner, and everyone's paths asked for from the game's recording.
+void TilledFrame()
+{
+    const Config& cfg = GetConfig();
+    const bool on = TilledOn(cfg);
+    // (Which track is loaded, and its paint's colour, also for the dirt's colour and shade and the ground's
+    // brightness: a supercross track's yellow dirt is told from sand by it - tilled::PaintYellow.)
+    const bool track = on || (cfg.shaders && (DirtOnlyOn(cfg) || cfg.groundBrightness > 1.0));
+    double yours[3];
+    const bool have = on && OwnPosition(yours);
+    tilled::Frame(track, have ? yours : nullptr, Seconds(), g_unitsPerMetre);
+    gamertags::FeedPaths(on);
+}
+
+// The rows' map on the graphics card, on texture unit `unit` (made active here): made, or cleared for
+// another track, and the tiles changed since sent up - a few a frame (each 8 KB), only while it's learning.
+void UploadTilled(int unit)
+{
+    g_gl.ActiveTexture(kTexture0 + unit);
+    if (!g_gl.TexSubImage2D)
+        return;
+    const unsigned generation = tilled::Generation();
+    static std::vector<tilled::Tile> tiles;
+    const bool clear = !g_res.till || g_res.tillGeneration != generation;
+    const int count = clear ? 0 : tilled::TakeTiles(16, tiles);
+    if (!clear && count == 0)
+        return;
+    // (The game's unpacking as it was - asked only on the frames something goes up, after the state
+    // saved this frame already waited on the driver.)
+    GLint rowLength = 0, skipRows = 0, skipPixels = 0, alignment = 4;
+    g_gl.GetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLength);
+    g_gl.GetIntegerv(GL_UNPACK_SKIP_ROWS, &skipRows);
+    g_gl.GetIntegerv(GL_UNPACK_SKIP_PIXELS, &skipPixels);
+    g_gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+    g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    g_gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    g_gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    if (clear) {
+        if (!g_res.till)
+            g_res.till = NewTexture(kRg32f, tilled::kSize, tilled::kSize, kRg, GL_FLOAT, GL_LINEAR);
+        const std::vector<float> zeros(static_cast<size_t>(tilled::kSize) * tilled::kSize * 2, 0.0f);
+        g_gl.BindTexture(GL_TEXTURE_2D, g_res.till);
+        g_gl.TexImage2D(GL_TEXTURE_2D, 0, kRg32f, tilled::kSize, tilled::kSize, 0, kRg, GL_FLOAT, zeros.data());
+        g_res.tillGeneration = generation;
+    } else {
+        g_gl.BindTexture(GL_TEXTURE_2D, g_res.till);
+        for (int i = 0; i < count; ++i)
+            g_gl.TexSubImage2D(GL_TEXTURE_2D, 0, tiles[i].x, tiles[i].y, tilled::kTile, tilled::kTile, kRg, GL_FLOAT,
+                               tiles[i].texels.data());
+    }
+    g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, rowLength);
+    g_gl.PixelStorei(GL_UNPACK_SKIP_ROWS, skipRows);
+    g_gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, skipPixels);
+    g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+}
+
 // ---- Gamer tags (Config::gamerTags, gamertags.h) --------------------------------------------------
 // The riders drawn this frame, and the names of those known over their heads: onto the window, hidden by
 // what's in front of them (its depth). stateSaved: the game's state is put back by the caller, but for the depth test's function
@@ -7785,6 +8424,7 @@ void TimerEnd(int slot)
 void GamerTagsNow(int w, int h, bool stateSaved, GLint depthFunc = 0)
 {
     const Config& cfg = GetConfig();
+    TilledFrame();  // (here too: once a frame, shaders or not)
     if (!cfg.gamerTags) {
         gamertags::Frame(0.0, false, nullptr, nullptr, 0, -1);
         return;
@@ -7836,6 +8476,10 @@ void GamerTagsNow(int w, int h, bool stateSaved, GLint depthFunc = 0)
     MatMul(P, g_frame.rendered, viewProj);
     const Vec3 up = WorldUp();
     const double reach = cfg.gamerTagDistance * g_unitsPerMetre;
+    // (Each rider's place in the race, as the standings count it: a copy taken only when it changed.)
+    static std::vector<int> places;
+    static unsigned placesVersion = 0;
+    const bool havePlaces = cfg.gamerTagPlace && standings::Places(places, placesVersion);
     for (size_t i = 0; i < riders.size(); ++i) {
         const gamertags::Tag tag = gamertags::Of(static_cast<int>(i));
         if (!tag.name[0] || tag.fade <= 0.0f)  // (you: no name)
@@ -7870,6 +8514,7 @@ void GamerTagsNow(int w, int h, bool stateSaved, GLint depthFunc = 0)
         t.alpha = static_cast<float>(fade);
         t.name = tag.name;
         t.lift = tag.lift;
+        t.place = havePlaces && tag.slot >= 0 && static_cast<size_t>(tag.slot) < places.size() ? places[static_cast<size_t>(tag.slot)] : 0;
         tags.push_back(t);
     }
     const double drawFrom = Seconds();
@@ -8176,7 +8821,7 @@ void NoteGroundLightColor(const double rgb[3])
 bool WantsGroundLightColor()
 {
     const Config& cfg = GetConfig();
-    return cfg.shaders && (DirtRecolorOn(cfg) || cfg.groundBrightness > 1.0);
+    return cfg.shaders && (DirtOnlyOn(cfg) || cfg.groundBrightness > 1.0);
 }
 
 bool FrameRenderedView(double rendered[16], double up[3])
@@ -8487,7 +9132,8 @@ bool WantsSkyShot()
 {
     const Config& cfg = GetConfig();
     static const bool off = GetEnvironmentVariableA("MXCAM_TEST_NO_SKYSHOT", nullptr, 0) > 0;  // (tests: the old way)
-    return !off && !g_frame.skyTried && cfg.shaders && (cfg.timeOfDay >= 0.0 || cfg.weather != kWeatherNone) && !g_res.failed;
+    return !off && !g_frame.skyTried && cfg.shaders &&
+           (cfg.timeOfDay >= 0.0 || cfg.weather == kWeatherRain || cfg.weather == kWeatherSnow) && !g_res.failed;  // (autumn: the sky as it is)
 }
 
 void SnapshotSky()
@@ -8645,7 +9291,7 @@ void TerrainPassDone()
 {
     g_frame.terrainDone = true;
     const Config& cfg = GetConfig();
-    if (!cfg.shaders || (cfg.dirtDetail <= 0.0 && cfg.tireMarks <= 0.0 && TireCoat(cfg) <= 0.0 && cfg.weather == kWeatherNone && !RoostOn(cfg) && cfg.groundBrightness <= 1.0 && !DirtRecolorOn(cfg)) || !g_frame.haveView || g_frame.terrainSnapshot || g_frame.applied ||
+    if (!cfg.shaders || (cfg.dirtDetail <= 0.0 && cfg.tireMarks <= 0.0 && TireCoat(cfg) <= 0.0 && cfg.weather == kWeatherNone && !RoostOn(cfg) && cfg.groundBrightness <= 1.0 && !DirtOnlyOn(cfg)) || !g_frame.haveView || g_frame.terrainSnapshot || g_frame.applied ||
         g_res.failed || !LoadGL())
         return;
     GLint drawFb = 0;
@@ -8665,8 +9311,12 @@ void TerrainPassDone()
     PrepareState();
     if (EnsureResources(w, h) && CaptureDepth(g_res.terrainFbo, g_res.terrainDepth)) {
         g_frame.terrainSnapshot = true;
-        if (cfg.tireMarks > 0.0)
-            FillTerrainFromDepth();  // the ground ahead of you, for the marks' air test
+        // The ground ahead of you, for the marks' air test: only while your wheels are followed (no bike, no
+        // test), and a frame in three - the ground ahead hardly changes in a twentieth of a second, and
+        // reading and placing it every frame cost a few tenths of a millisecond of the game's own time.
+        static unsigned airFrame = 0;
+        if (cfg.tireMarks > 0.0 && (g_wheels[0].on || g_wheels[1].on) && airFrame++ % 3 == 0)
+            FillTerrainFromDepth();
     }
     Restore(saved);
 }
@@ -8972,6 +9622,39 @@ bool GetOwnBikeFrame(OwnBikeFrame& out)
         axle[1] = at.y;
         axle[2] = at.z;
     }
+    return true;
+}
+
+double GameUnitsPerMetre() { return g_unitsPerMetre; }
+
+// (The fender's tip from the front axle, m: ahead of it and up over the tyre.)
+constexpr double kFenderAheadOfAxle = 0.30;
+constexpr double kFenderAboveAxle   = 0.40;
+
+bool BikeFrontOnBike(double front[3], double eye[3])
+{
+    LoadLearnedBike();
+    const BikeModel& b = g_bikeModel;
+    const Wheel& wheel = g_wheels[1];
+    const double u = g_unitsPerMetre;
+    Vec3 p;
+    const bool learnt = wheel.onBikeWeight > 0;
+    if (learnt)
+        p = wheel.onBike + b.forward * (kFenderAheadOfAxle * u) + b.up * (kFenderAboveAxle * u);
+    else  // (from the eyes as it usually sits: learnt bikes put it 0.84 m ahead, 0.83 m below)
+        p = b.eye + b.forward * (0.84 * u) - b.up * (0.83 * u);
+    p.x = b.eye.x;  // (on the bike's centre line)
+    front[0] = p.x; front[1] = p.y; front[2] = p.z;
+    eye[0] = b.eye.x; eye[1] = b.eye.y; eye[2] = b.eye.z;
+    return learnt;
+}
+
+bool CameraFieldOfView(double& cotHalfY, double& cotHalfX)
+{
+    if (!g_haveProjCamera || std::fabs(g_projCamera[5]) < 1e-6f || std::fabs(g_projCamera[0]) < 1e-6f)
+        return false;
+    cotHalfY = std::fabs(g_projCamera[5]);
+    cotHalfX = std::fabs(g_projCamera[0]);
     return true;
 }
 

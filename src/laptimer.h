@@ -8,6 +8,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace mxcam {
 namespace laptimer {
@@ -52,6 +53,15 @@ struct Display {
     int         gates = 0;         // timing gates in this lap
 };
 Display Current(double now);
+
+// The track the game says it's on (the replay it records names it; "" none): taken as the track at once.
+// NewTrack forgets it.
+void SetTrackName(const std::string& name);
+
+// The track told (for the standings, standings.h): an id (another for another track; 0 none), and its
+// timing gates - each one's middle and its way through (cx cz dx dz) - with its laps' checkpoints.
+unsigned CourseId();
+bool CourseOf(std::vector<double>& gates, std::vector<int>& first, std::vector<int>& normal);
 
 // For tests: the tracks from these timing_gates texts only (none read from disk); spacings: their
 // heightmaps' (terrain.hf), or null.

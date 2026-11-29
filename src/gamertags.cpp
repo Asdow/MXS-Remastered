@@ -24,6 +24,8 @@
 
 #include "log.h"
 #include "paths.h"
+#include "standings.h"
+#include "tilled.h"
 
 namespace mxcam {
 namespace gamertags {
@@ -52,8 +54,12 @@ struct Where {
     unsigned tick;
     float    x, z;  // shares of the track's width
 };
+struct Fresh {  // a state as read (tilled dirt learns the track's way from them)
+    unsigned slot, tick;
+    float    x, z;
+};
 struct Rider {
-    std::string       name;
+    std::string       name, number, bike;  // (bike: the header's line - its model, then its skins)
     std::deque<Where> path;  // by the tick it was there
     std::deque<Where> held;  // by the tick it came in
 };
@@ -99,13 +105,16 @@ class Recording {
 public:
     void Reset()
     {
+        ++serial;
         pending_.clear();
         at_ = 0;
         riders.clear();
+        fresh.clear();
         track.clear();
         header_ = states_ = bad = false;
         previous_ = 0;
         tick = 0;
+        laps = 0;
         own = -1;
     }
     void Feed(const char* bytes, size_t count)
@@ -138,8 +147,12 @@ public:
     bool Ready() const { return header_ && !bad; }
 
     std::vector<Rider> riders;
+    std::vector<Fresh> fresh;      // every state read, for tilled dirt (taken by Work; only while wanted)
+    bool               keepFresh = false;
+    unsigned           serial = 0;     // which recording this is (one more each time it starts over)
     std::string        track;
     unsigned           tick = 0;   // the last record's
+    int                laps = 0;   // the race's (0 not known)
     int                own = -1;   // you: the first state recorded, at the start (-1: you came to watch)
     bool               bad = false;
 
@@ -167,8 +180,17 @@ private:
         char* end = nullptr;
         if (line.compare(0, 2, "MX") == 0)
             version = static_cast<int>(std::strtol(line.c_str() + 2, &end, 10));
-        if (end && *end == ' ')
-            count = static_cast<int>(std::strtol(end, nullptr, 10));
+        if (end && *end == ' ') {
+            char* next = nullptr;
+            count = static_cast<int>(std::strtol(end, &next, 10));
+            // (Then the race's length in ticks, and its laps.)
+            if (next && *next == ' ') {
+                char* after = nullptr;
+                std::strtol(next, &after, 10);
+                if (after && *after == ' ')
+                    laps = std::max(0, static_cast<int>(std::strtol(after, nullptr, 10)));
+            }
+        }
         if (version <= 0 || count <= 0 || count > kMaxRiders) {
             bad = true;
             return false;
@@ -183,6 +205,8 @@ private:
                 return false;
             }
             r.name = Plain(name);
+            r.number = Plain(number);
+            r.bike = skins;
         }
         riders.swap(all);
         track = trackName;
@@ -206,6 +230,8 @@ private:
                 continue;
             const auto Share = [](const unsigned char* q) { return static_cast<float>((q[0] | q[1] << 8 | q[2] << 16) / 16777216.0); };
             path.push_back(Where{ t, Share(p + 5), Share(p + 11) });
+            if (keepFresh && fresh.size() < (1u << 21))
+                fresh.push_back(Fresh{ slot, t, path.back().x, path.back().z });
             while (path.size() > 2 && path.front().tick + static_cast<unsigned>(kKeep * kTicks) < t)
                 path.pop_front();
             // (And when it came in: the last of a record's states for it, at the record's tick.)
@@ -254,9 +280,12 @@ struct Shared {
     std::vector<Named>  named;  // ours -> the game's thread
     unsigned            version = 0;
     std::atomic<bool>   on{ false }, running{ false };
+    std::atomic<bool>   feed{ false };  // tilled dirt wants everyone's paths (the file read even with the tags off)
     std::atomic<double> worldSize{ 0.0 };
     std::atomic<double> clock{ 0.0 };  // Frame's clock less Steady's
     std::atomic<bool>   report{ false };  // F11: the report asked for
+    std::string         track;            // the track of the recording being written now (under lock)
+    std::atomic<unsigned> trackSerial{ 0 };  // one more each time another recording's track is told
 };
 // (Never freed: the thread may still be going as the game closes.)
 Shared& TheShared()
@@ -269,6 +298,11 @@ std::vector<Track> g_tracks;
 std::vector<int>   g_of;  // riders[i]'s track
 std::vector<Seen>  g_unsent;
 unsigned           g_nextId = 1, g_versionSeen = 0;
+// Which rider drawn is yours: held, not taken afresh each frame (at the start gate the next rider is a
+// metre away, and for a moment the one nearest your position could be theirs: their tag went and yours
+// came). Another one is taken for yours only once it has been for a second on end.
+unsigned           g_ownId = 0, g_ownCandidate = 0;
+double             g_ownCandidateSince = -1;
 double             g_sentAt = -1, g_lastFrame = -1;
 
 // (For tests: the track's width, its middle where the world's is.)
@@ -314,6 +348,8 @@ public:
         lag_.clear();
         lagCount_.clear();
         told_ = false;
+        ownVotes_.clear();
+        ownSlot_ = -1;
     }
     // Nothing written for a while (the game paused, the race over): its clock is found again when it goes on.
     void Quiet()
@@ -338,6 +374,11 @@ public:
         offsets_.push_back({ now, now - recording.tick / kTicks });
         while (now - offsets_.front().first > 10.0)
             offsets_.pop_front();
+    }
+    bool Own(unsigned id) const
+    {
+        const auto it = own_.find(id);
+        return it != own_.end() && it->second;
     }
     void Add(const std::vector<Seen>& seen)
     {
@@ -388,7 +429,7 @@ public:
             int      slot, count;
             double   shift;
         };
-        std::vector<Pair> pairs;
+        std::vector<Pair> pairs, asYours;
         std::vector<double> delays;  // of the riders drawn that fit one recorded, and no other
         const auto Fit = [&](const std::deque<Seen>& path, const std::deque<Where>& ride, double shift, int& count) {
             const double latest = offset + ride.back().tick / kTicks - shift;  // (seen later than this: not recorded yet)
@@ -431,8 +472,10 @@ public:
                 const std::deque<Where>& ride = recording.riders[s].path;
                 if (ride.size() < 2 || ride.back().tick + static_cast<unsigned>(3 * kTicks) < recording.tick)
                     continue;  // (gone)
-                if (own_[entry.first] && static_cast<int>(s) != recording.own)
-                    continue;  // (yours is only ever yourself: not the rider beside you, when you aren't in the file)
+                // (Yours is only ever yourself - not the rider beside you, when you aren't in the file - unless
+                // yourself is already someone else drawn: then the one taken for yours, wrongly, is matched
+                // as any other, after (otherAsYours).)
+                const bool otherAsYours = own_[entry.first] && static_cast<int>(s) != OwnSlot();
                 bool close = false;  // (anywhere near where it's drawn, of late)
                 for (auto w = ride.rbegin(); w != ride.rend() && !close; ++w)
                     close = std::hypot(w->x * worldSize - last.x, w->z * worldSize - last.z) < 50.0;
@@ -471,9 +514,10 @@ public:
                 }
                 const bool mine = had != taken_.end() && had->second == static_cast<int>(s) && !doubt;
                 if (cost < (mine ? 14.0 : 8.0))
-                    pairs.push_back(Pair{ (mine ? rated * 0.7 - 1.0 : rated) - (own_[entry.first] && static_cast<int>(s) == recording.own ? 3.0 : 0.0) -
-                                              (SkinOf(skins_[entry.first]) == static_cast<int>(s) ? 1.5 : 0.0),
-                                          entry.first, static_cast<int>(s), count, shift });
+                    (otherAsYours ? asYours : pairs)
+                        .push_back(Pair{ (mine ? rated * 0.7 - 1.0 : rated) - (own_[entry.first] && static_cast<int>(s) == OwnSlot() ? 3.0 : 0.0) -
+                                             (SkinOf(skins_[entry.first]) == static_cast<int>(s) ? 1.5 : 0.0),
+                                         entry.first, static_cast<int>(s), count, shift });
             }
             if (best < 3.0 && second > best + 6.0)
                 delays.push_back(bestShift);
@@ -514,6 +558,42 @@ public:
                 n = std::min(n + 1, 100);
             }
         }
+        // A rider taken for yours (it's drawn where your rider is thought to be) while yourself is someone
+        // else drawn: whoever it fits. (A rider a metre or two from you, for a moment nearer where yours is
+        // thought to be: its tag went, and your own name came up over your head.)
+        if (OwnSlot() >= 0 && static_cast<size_t>(OwnSlot()) < slotTaken.size() && slotTaken[static_cast<size_t>(OwnSlot())]) {
+            std::sort(asYours.begin(), asYours.end(), [](const Pair& a, const Pair& b) { return a.cost < b.cost; });
+            for (const Pair& p : asYours) {
+                if (slotTaken[static_cast<size_t>(p.slot)] || taken.count(p.id))
+                    continue;
+                taken[p.id] = p.slot;
+                slotTaken[static_cast<size_t>(p.slot)] = 1;
+            }
+        }
+        // Which of the recording's riders is you: whoever the rider drawn where yours is thought to be
+        // keeps being - a vote over the last half minute or so, the recording's own word to start with (a
+        // rider wrongly taken for yours for a moment can't take it over; in a race against bots, where
+        // the recording's word can be a bot's, yours soon outvotes it).
+        if (ownVotes_.size() != recording.riders.size()) {
+            ownVotes_.assign(recording.riders.size(), 0.0);
+            ownSlot_ = -1;
+        }
+        if (ownSlot_ < 0 && recording.own >= 0 && static_cast<size_t>(recording.own) < ownVotes_.size()) {
+            ownSlot_ = recording.own;
+            ownVotes_[static_cast<size_t>(ownSlot_)] = 20.0;
+        }
+        for (double& v : ownVotes_)
+            v *= 0.995;
+        for (const auto& tk : taken)
+            if (own_[tk.first] && static_cast<size_t>(tk.second) < ownVotes_.size())
+                ownVotes_[static_cast<size_t>(tk.second)] += 1.0;
+        for (size_t s = 0; s < ownVotes_.size(); ++s)
+            if (ownSlot_ < 0 ? ownVotes_[s] >= 10.0 : ownVotes_[s] > ownVotes_[static_cast<size_t>(ownSlot_)] + 20.0) {
+                if (ownSlot_ >= 0)
+                    Log("gamer tags: you are %s in the recording (was %s)", recording.riders[s].name.c_str(),
+                        recording.riders[static_cast<size_t>(ownSlot_)].name.c_str());
+                ownSlot_ = static_cast<int>(s);
+            }
         // The skin each is drawn with, if nobody else has it: whose it is.
         for (const auto& t : taken) {
             const unsigned skin = skins_[t.first];
@@ -563,6 +643,8 @@ public:
         }
     }
     const std::unordered_map<unsigned, int>& Taken() const { return taken_; }
+    // Which of the recording's riders is you (-1 not known).
+    int OwnSlot() const { return ownSlot_ >= 0 ? ownSlot_ : recording.own; }
 
     // F11's report: each rider drawn, and who in the recording was nearest it - at the same time, and at
     // whatever time puts them nearest (how far off the clock or the place is).
@@ -645,6 +727,8 @@ private:
     std::unordered_map<unsigned, SkinVotes>        votes_;  // by skin
     std::unordered_map<unsigned, unsigned>         skins_;  // by track
     std::unordered_map<unsigned, bool>             own_;
+    std::vector<double>                            ownVotes_;  // by slot: how often the rider taken for yours was it (decaying)
+    int                                            ownSlot_ = -1;
     static bool InSight(const std::deque<Seen>& path, double now) { return !path.empty() && now - path.back().t < 0.4; }
     // Whose skin it is (-1 not known, or more than one's).
     int SkinOf(unsigned skin) const
@@ -672,7 +756,10 @@ void Publish()
     named.reserve(m.Taken().size());
     for (const auto& t : m.Taken()) {
         const Rider& r = m.recording.riders[static_cast<size_t>(t.second)];
-        const bool you = t.second == m.recording.own;
+        // (Yours: the one who is you in the recording (OwnSlot: voted on, not the recording's word alone,
+        // which in a race against bots can be one of them; never by a name - every bot has the same one).
+        // Not the rider held as yours as drawn: that can be the one beside you for a moment.)
+        const bool you = t.second == m.OwnSlot();
         named.push_back(Named{ t.first, t.second, you ? std::string() : r.name });
     }
     Shared& s = TheShared();
@@ -798,8 +885,14 @@ void Work()
     int retries = 0;
     double grewAt = -1e9, lookedAt = -1e9, matchedAt = -1e9, badAt = -1e9;
     const double startedAt = Steady();
-    while (s.on) {
+    unsigned raceSent = 0;  // (the recording the standings were last told of)
+    unsigned trackTold = 0;  // (the recording whose track was last told)
+    while (s.on || s.feed || standings::Wanted()) {
         const double now = Steady();
+        const bool board = standings::Wanted();
+        m.recording.keepFresh = s.feed || board;
+        if (!m.recording.keepFresh)
+            m.recording.fresh.clear();
         // The file wasn't there, or the game went on in another one under its name: looked for now and then.
         if (now - lookedAt > 2.0 && (!file.IsOpen() || now - grewAt > 1.5)) {
             lookedAt = now;
@@ -831,7 +924,7 @@ void Work()
                 m.Reset();
             }
             bool grew = false;
-            while (at < size && s.on && !m.recording.bad) {
+            while (at < size && (s.on || s.feed || standings::Wanted()) && !m.recording.bad) {
                 const size_t got = file.Read(at, buffer.data(), static_cast<size_t>(std::min<unsigned long long>(buffer.size(), size - at)));
                 if (!got)
                     break;
@@ -851,11 +944,54 @@ void Work()
                     Log("gamer tags: the game is recording: %d riders%s", static_cast<int>(m.recording.riders.size()),
                         m.recording.own >= 0 ? ", you among them" : "");
                 live = true;
+                // Which track the race being written now is on (the lap timer takes it: a stadium's tracks
+                // share a start gate, and it had guessed another one).
+                if (trackTold != m.recording.serial && m.recording.Ready() && !m.recording.track.empty()) {
+                    trackTold = m.recording.serial;
+                    {
+                        const std::lock_guard<std::mutex> hold(s.lock);
+                        s.track = m.recording.track;
+                    }
+                    ++s.trackSerial;
+                }
                 grewAt = now;
                 m.Grew(Steady() + s.clock);
             }
             if (at >= size)
                 caughtUp = true;
+        }
+        // Everyone's paths, for tilled dirt - once the file is known to be this race's (being written now:
+        // a file left from before may be another track's), its earlier part too. Not yours: tilled dirt
+        // has your own position, as it's drawn.
+        if ((s.feed || board) && live && !m.recording.fresh.empty() && s.worldSize > 0) {
+            const double world = s.worldSize;
+            if (s.feed)
+                for (const Fresh& f : m.recording.fresh) {
+                    if (static_cast<int>(f.slot) == m.recording.own)
+                        continue;
+                    tilled::Recorded(2 + static_cast<int>(f.slot) + 256 * static_cast<int>(m.recording.serial % 1000000u), f.x * world,
+                                     f.z * world, f.tick / kTicks);
+                }
+            // The standings: everyone's, yours too (the race's riders first, once a recording).
+            if (board && m.recording.Ready()) {
+                if (raceSent != m.recording.serial) {
+                    raceSent = m.recording.serial;
+                    std::vector<std::string> numbers, names, bikes;
+                    for (const Rider& r : m.recording.riders) {
+                        numbers.push_back(r.number);
+                        names.push_back(r.name);
+                        bikes.push_back(r.bike);
+                    }
+                    standings::NewRace(raceSent, numbers, names, bikes, m.recording.own, m.recording.laps);
+                }
+                static std::vector<standings::Sample> samples;
+                samples.clear();
+                for (const Fresh& f : m.recording.fresh)
+                    samples.push_back(standings::Sample{ static_cast<int>(f.slot), static_cast<float>(f.x * world),
+                                                         static_cast<float>(f.z * world), f.tick / kTicks });
+                standings::Feed(raceSent, samples);
+            }
+            m.recording.fresh.clear();
         }
         if (live && (now - grewAt > 5.0 || m.recording.bad)) {
             live = false;
@@ -903,6 +1039,42 @@ void SetWorldSize(double size) { TheShared().worldSize = size; }
 
 void Report() { TheShared().report = true; }
 
+// The thread going while the tags or tilled dirt want it (a thread still letting go is followed by another).
+static void KeepGoing()
+{
+    Shared& s = TheShared();
+    if ((s.on || s.feed || standings::Wanted()) && !s.running) {
+        s.running = true;
+        std::thread(Work).detach();
+    }
+}
+
+bool RecordedTrack(std::string& name, unsigned& serial)
+{
+    Shared& s = TheShared();
+    const unsigned now = s.trackSerial.load();
+    if (now == serial)
+        return false;
+    const std::lock_guard<std::mutex> hold(s.lock);
+    name = s.track;
+    serial = now;
+    return true;
+}
+
+void FeedStandings(bool want)
+{
+    standings::Want(want);
+    if (want)
+        KeepGoing();
+}
+
+void FeedPaths(bool want)
+{
+    TheShared().feed = want;
+    if (want)
+        KeepGoing();
+}
+
 void Frame(double now, bool on, const float (*riders)[3], const unsigned* skins, int count, int own)
 {
     Shared& s = TheShared();
@@ -919,13 +1091,8 @@ void Frame(double now, bool on, const float (*riders)[3], const unsigned* skins,
     const float middle = static_cast<float>(0.5 * TestWorld());
     if (middle > 0)
         s.worldSize = TestWorld();
-    if (!s.on) {
-        if (s.running)
-            return;  // (the last thread still letting go)
-        s.on = true;
-        s.running = true;
-        std::thread(Work).detach();
-    }
+    s.on = true;
+    KeepGoing();
     const float dt = static_cast<float>(g_lastFrame >= 0 ? std::min(std::max(now - g_lastFrame, 0.0), 0.1) : 0.0);
     g_lastFrame = now;
 
@@ -1003,11 +1170,25 @@ void Frame(double now, bool on, const float (*riders)[3], const unsigned* skins,
         Track& t = g_tracks[static_cast<size_t>(best)];
         std::copy(riders[i], riders[i] + 3, t.pos);
         t.skin = skins ? skins[i] : 0;
-        t.own = i == own;
+        if (i == own && t.id != g_ownId) {
+            if (t.id != g_ownCandidate) {
+                g_ownCandidate = t.id;
+                g_ownCandidateSince = now;
+            }
+            bool ownSeen = false;  // (yours still drawn at all: no reason to wait for another)
+            for (const Track& o : g_tracks)
+                ownSeen = ownSeen || (o.id == g_ownId && o.used && now - o.seen < 0.5);
+            if (!ownSeen || now - g_ownCandidateSince >= 1.0)
+                g_ownId = t.id;
+        } else if (i == own) {
+            g_ownCandidate = 0;
+        }
         t.seen = now;
         t.used = true;
         g_of[static_cast<size_t>(i)] = best;
     }
+    for (Track& t : g_tracks)
+        t.own = t.used && t.id == g_ownId;
     // To the thread, and what it made of them (never waited for).
     if (now - g_sentAt >= 0.04 || now < g_sentAt) {
         g_sentAt = now;
@@ -1060,11 +1241,11 @@ Tag Of(int i)
 {
     static float none = 0;
     if (i < 0 || i >= static_cast<int>(g_of.size()) || g_of[static_cast<size_t>(i)] < 0)
-        return Tag{ "", 0.0f, &none };
+        return Tag{ "", 0.0f, &none, -1 };
     Track& t = g_tracks[static_cast<size_t>(g_of[static_cast<size_t>(i)])];
     if (t.own)
-        return Tag{ "", 0.0f, &t.lift };  // (yours: never a name, whoever it's next to)
-    return Tag{ t.name.c_str(), t.fade, &t.lift };
+        return Tag{ "", 0.0f, &t.lift, -1 };  // (yours: never a name, whoever it's next to)
+    return Tag{ t.name.c_str(), t.fade, &t.lift, t.slot };
 }
 
 // ---- Tests ----------------------------------------------------------------------------------------
@@ -1105,7 +1286,7 @@ int TestSlotOf(int i)
     return g_tracks[static_cast<size_t>(g_of[static_cast<size_t>(i)])].slot;
 }
 
-int TestOwnSlot() { return TheMatcher().recording.own; }
+int TestOwnSlot() { return TheMatcher().OwnSlot(); }
 
 unsigned TestTrackOf(int i)
 {

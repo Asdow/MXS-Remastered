@@ -75,6 +75,28 @@
 
 namespace {
 
+// Where a test window opens: the top-left of a monitor other than the main one (the user works on the
+// main one), else the main one's corner.
+POINT TestWindowCorner()
+{
+    POINT at{ 0, 0 };
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+            MONITORINFO info{};
+            info.cbSize = sizeof info;
+            if (GetMonitorInfoA(monitor, &info) && !(info.dwFlags & MONITORINFOF_PRIMARY)) {
+                POINT* p = reinterpret_cast<POINT*>(data);
+                p->x = info.rcWork.left;
+                p->y = info.rcWork.top;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&at));
+    return at;
+}
+
 #define GL_FUNCTIONS(X) \
     X(wglCreateContext) X(wglMakeCurrent) X(wglDeleteContext) X(wglGetProcAddress) X(glGetError) \
     X(glGetIntegerv) X(glIsEnabled) X(glEnable) X(glDisable) X(glViewport) X(glClearColor)       \
@@ -515,7 +537,8 @@ int main(int argc, char** argv)
     RegisterClassA(&wc);
     RECT frame = { 0, 0, W, H };
     AdjustWindowRect(&frame, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND window = CreateWindowA(wc.lpszClassName, "MXCam postfx test", WS_OVERLAPPEDWINDOW, 0, 0, frame.right - frame.left,
+    const POINT corner = TestWindowCorner();  // (on the second monitor, when there is one)
+    HWND window = CreateWindowA(wc.lpszClassName, "MXCam postfx test", WS_OVERLAPPEDWINDOW, corner.x, corner.y, frame.right - frame.left,
                                 frame.bottom - frame.top, nullptr, nullptr, wc.hInstance, nullptr);
     ShowWindow(window, SW_SHOWNOACTIVATE);
     HDC dc = GetDC(window);
@@ -548,6 +571,20 @@ int main(int argc, char** argv)
     PROC(EnableVertexAttribArray, "glEnableVertexAttribArray") PROC(ActiveTexture, "glActiveTexture")
     PROC(DeleteBuffers, "glDeleteBuffers") PROC(DeleteVertexArrays, "glDeleteVertexArrays")
 #undef PROC
+    // (Timed modes: the frame's time on the graphics card too - two timestamps, start and end of the frame's
+    // drawing, before the swap: the window may sit on a monitor another graphics adapter drives, and the
+    // copy over to it made the frame's wall-clock time noisy.)
+    using PFN_GenQueries = void(APIENTRY*)(GLsizei, GLuint*);
+    using PFN_QueryCounter = void(APIENTRY*)(GLuint, GLenum);
+    using PFN_GetQueryObjectui64v = void(APIENTRY*)(GLuint, GLenum, unsigned long long*);
+    const auto genQueries = reinterpret_cast<PFN_GenQueries>(p_wglGetProcAddress("glGenQueries"));
+    const auto queryCounter = reinterpret_cast<PFN_QueryCounter>(p_wglGetProcAddress("glQueryCounter"));
+    const auto getQuery64 = reinterpret_cast<PFN_GetQueryObjectui64v>(p_wglGetProcAddress("glGetQueryObjectui64v"));
+    GLuint stamps[2] = {};
+    const bool gpuTimed = genQueries && queryCounter && getQuery64;
+    if (gpuTimed)
+        genQueries(2, stamps);
+    double gpuMs = 0;
 
     printf("postfx test, mode '%s'\n", mode.c_str());
     // The terrain: like MX Simulator's, patches of one unit mesh placed by u_meshoffset / u_meshscale.
@@ -1013,7 +1050,8 @@ int main(int argc, char** argv)
     // drawn with the bare view, as the game draws much of a track's scenery), nearly all far outside the
     // shadow distance: none of those may cost the shadow map anything.
     const bool shadowFar = mode == "shadowfar";
-    const bool timing = mode == "shadowperf" || mode == "shadowperf0" || shadowFar || snowTiming;
+    // (MXCAM_TEST_TIME: any mode timed the same way - every frame finished, the mean after 40 frames.)
+    const bool timing = mode == "shadowperf" || mode == "shadowperf0" || shadowFar || snowTiming || getenv("MXCAM_TEST_TIME");
     const bool hiddenWheels = mode == "tireshidden";
     // gatebox: the same bike, standing still for 3.4 s beside a box the game then stops drawing (like
     // the start gate): the box must not be taken for part of your bike.
@@ -1075,6 +1113,13 @@ int main(int argc, char** argv)
             if (double(count.QuadPart - runStart.QuadPart) / double(frequency.QuadPart) > (getenv("MXCAM_TEST_TAGS_SECONDS") ? atof(getenv("MXCAM_TEST_TAGS_SECONDS")) : 3.0))
                 frames = frameIndex + 1;
         }
+        // (MXCAM_TEST_SECONDS: any mode run this long, its last frame saved as rival's is.)
+        if (const char* seconds = getenv("MXCAM_TEST_SECONDS")) {
+            LARGE_INTEGER count;
+            QueryPerformanceCounter(&count);
+            frames = double(count.QuadPart - runStart.QuadPart) / double(frequency.QuadPart) > atof(seconds) ? frameIndex + 1
+                                                                                                          : (std::max)(frames, frameIndex + 2);
+        }
         if (stadiumSwap && frameIndex == 10) {  // another track: the box's arrays and buffers go, the roof comes
             const GLuint before[3] = { arrays[7], roofBuffers[0], roofBuffers[1] };
             gl.DeleteVertexArrays(1, &arrays[7]);
@@ -1087,6 +1132,8 @@ int main(int argc, char** argv)
                    before[0] == arrays[7] && before[1] == roofBuffers[0] ? "the same names" : "other names");
         }
         QueryPerformanceCounter(&frameStart);
+        if (timing && gpuTimed)
+            queryCounter(stamps[0], 0x8E28);  // GL_TIMESTAMP
         if (tiresLate && frameIndex == 3) {  // the tire dirt turned on in the menu (read again at frame 6)
             std::string on = settings;
             on.replace(on.find("TireDirt=0"), 10, "TireDirt=0.75");
@@ -1868,6 +1915,8 @@ int main(int argc, char** argv)
         }
         gl.ActiveTexture(0x84C0);
         p_glDisable(GL_BLEND);
+        if (timing && gpuTimed)
+            queryCounter(stamps[1], 0x8E28);
         p_wglSwapBuffers(dc);
         // MXCAM_TEST_OVERLAY_SHOT: overlay.bmp, the frame as presented, with what the mod draws over
         // it at the swap (its HUD: the dab indicator, the lap timer). To look at; not for the checks.
@@ -1886,6 +1935,12 @@ int main(int argc, char** argv)
             if (frameIndex >= 40) {  // after warming up
                 timedMs += 1000.0 * double(frameEnd.QuadPart - frameStart.QuadPart) / double(frequency.QuadPart);
                 ++timedFrames;
+                if (gpuTimed) {
+                    unsigned long long a = 0, b = 0;
+                    getQuery64(stamps[0], 0x8866, &a);  // GL_QUERY_RESULT
+                    getQuery64(stamps[1], 0x8866, &b);
+                    gpuMs += (b > a ? double(b - a) : 0.0) / 1.0e6;
+                }
             }
         } else {
             Sleep(15);
@@ -2349,6 +2404,10 @@ int main(int argc, char** argv)
         printf("    right in front of the plate %d\n", underPlate.r);
         Check(underPlate.r > 60, "the light starts right in front of the plate");
         Check(aside.r < 45, "a narrow beam is skinnier");
+    }
+    if (timing && gpuTimed && timedFrames > 0)
+        printf("    gpu: %.3f ms per frame (start to end of its drawing, before the swap)\n", gpuMs / timedFrames);
+    if (false) {
     } else if (snowTiming) {
         printf("    %s: %.3f ms per frame (%d frames)\n",
                mode == "snowperf" ? "snow at 100%, snowfall 100%" : mode == "snowperf0" ? "snow off"

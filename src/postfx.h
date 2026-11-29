@@ -128,6 +128,14 @@ bool GetOwnAnchors(OwnAnchors& out);
 // middle; false when neither was seen in the last quarter second. For the lap timer (laptimer.h),
 // asked at the end of the frame.
 bool OwnPosition(double position[3]);
+// Game units in a metre (measured from the bike: MX Simulator's are feet), and the camera projection's
+// cot of half its vertical and horizontal field of view (false before one is known).
+double GameUnitsPerMetre();
+bool CameraFieldOfView(double& cotHalfY, double& cotHalfX);
+// The tip of your bike's front fender in the bike model's own space (game units), from its front axle as
+// learnt for the headlight (true), or, before that is known, a usual place ahead of and below the eyes;
+// and where the rider's eyes sit on the bike (learnt, or a usual place).
+bool BikeFrontOnBike(double front[3], double eye[3]);
 
 // Your bike for the dirt on its body (proc_hooks PaintBikeDirt): its model in the game's own camera
 // space (the raw view the game drew with, times the model) as last found, the bike model's own axes,

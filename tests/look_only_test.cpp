@@ -21,6 +21,15 @@
 
 namespace mxcam {
 bool IsDumping() { return false; }  // the frame dump lives in hooks.cpp, not linked here
+namespace gamepad {                 // (the controller binds' names, for the ini: not needed here)
+const char* ControlKey(int) { return ""; }
+int ParseControl(const char*) { return 0; }
+}  // namespace gamepad
+namespace postfx {                  // (postfx.cpp's accessors, not linked here: keep bike in view stays off)
+double GameUnitsPerMetre() { return 3.2808; }
+bool CameraFieldOfView(double&, double&) { return false; }
+bool BikeFrontOnBike(double front[3], double eye[3]) { front[0] = front[1] = front[2] = eye[0] = eye[1] = eye[2] = 0; return false; }
+}  // namespace postfx
 }
 
 using namespace mxcam;

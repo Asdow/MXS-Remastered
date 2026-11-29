@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
 
 namespace mxcam {
 namespace gamertags {
@@ -16,6 +17,18 @@ namespace gamertags {
 // are on; on false lets the file go. now: seconds, any steady clock. skins: the texture each is drawn with
 // (0 not known), own: which of them is yours (-1 not known): both only help.
 void Frame(double now, bool on, const float (*riders)[3], const unsigned* skins, int count, int own);
+
+// Tilled dirt (tilled.h) wants every rider's path from the recording: it's read while this is so, even with
+// the tags off, and handed to tilled::Recorded. Once a frame.
+void FeedPaths(bool want);
+
+// The standings (standings.h) want everyone's states from the recording: read while this is so, even with
+// the tags off. Once a frame.
+void FeedStandings(bool want);
+
+// The track of the race the game is recording now (its folder's name, as the recording has it): true,
+// name filled, when another than the caller's serial (which is moved on) has been told.
+bool RecordedTrack(std::string& name, unsigned& serial);
 
 // F11: MXS_REMASTERED_tags.txt - each rider drawn and who in the recording was near it (written by the
 // thread, a moment later; only while the tags are on).
@@ -30,6 +43,7 @@ struct Tag {
     const char* name;
     float       fade;
     float*      lift;
+    int         slot;  // which of the recording's riders (standings::Places), -1 not known
 };
 Tag Of(int i);
 

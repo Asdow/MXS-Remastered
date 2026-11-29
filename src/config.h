@@ -16,7 +16,7 @@ namespace mxcam {
 // re-press adds about 2 bytes a segment of boxes on top.
 constexpr unsigned long long kMarkSegBytes = 48;
 
-constexpr int kWeatherNone = 0, kWeatherRain = 1, kWeatherSnow = 2;
+constexpr int kWeatherNone = 0, kWeatherRain = 1, kWeatherSnow = 2, kWeatherAutumn = 3;
 
 struct Config {
     // [General]
@@ -58,6 +58,8 @@ struct Config {
     double maxRollCorrectionDeg = 90.0;
     double steadiness           = 0.6;    // 0..2 how much of the bike's quick jolts (bumps, landings, suspension) the view ignores
     double leanLimiter          = 0.0;    // 0..1 how much of the game camera's swing as you lean forward / back is taken out (0: off)
+    double keepFrontInView      = 0.0;    // 0..1 first person: the head tilts down (and turns back) to keep the bike's front end on
+                                          // screen when it would drop out of it (0: off; camera.cpp KeepFrontInView)
 
     // [Air]
     double airLooseness     = 0.6;        // 0..1 how much of the nose's left / right swing in the air the view lets pass
@@ -131,6 +133,7 @@ struct Config {
     bool   shadowObjects    = true;       // detailed shadows: everything else solid casts them (track objects, trees, stands)
     double groundBrightness = 1.0;        // 1..3: the ground alone brighter, its dark places (berms in shade) the most
     double dirtColor = 1.0;               // 0..2: how strong the dirt's own colour is (1 as the track has it; grass left alone)
+    bool   tilledDirt = false;            // the dirt worked into rows that follow the track (learnt from riding: tilled.h)
     int    dirtShade = 0;                 // the dirt's colour: 0 as the track has it, 1 rich brown, 2 red clay (sand and grass left alone)
     bool   shadowGround     = true;       // detailed shadows: the ground turned away from the sun is shaded (berm faces, slopes)
     double shadowSoftness   = 0.5;        // 0..1 detailed shadows' edges: 0 crisp, 1 soft (and the steps a
@@ -147,7 +150,9 @@ struct Config {
     int    weather          = 0;          // kWeatherNone, kWeatherRain (drops falling around you and splashing
                                           // on the ground, wet ground and bikes, puddles, a dark overcast sky;
                                           // the bike shader's wet shine, proc_hooks PaintWet) or kWeatherSnow
-                                          // (snow on the ground, your ruts dig through it; an overcast sky)
+                                          // (snow on the ground, your ruts dig through it; an overcast sky) or
+                                          // kWeatherAutumn (leaves falling, lying on the ground; the roost
+                                          // leaves and sticks)
     double rainfall         = 0.6;        // 0..1 how hard it rains (the drops around you, the ripples in the
                                           // puddles, the haze in the distance); 0: wet, nothing falling
     double rainWind         = 0.15;       // 0..1 how hard the wind blows the rain sideways
@@ -176,7 +181,13 @@ struct Config {
                                           // blizzard's wind, louder the more it snows and blows
     double snowTires        = 0.6;        // 0..1 how loud your tires sound in the snow (0: silent; thunder.h):
                                           // a crunch that plays louder and faster the faster you ride
-    bool   ultraGraphics    = false;      // more ground detail, further out, lit more strongly (postfx Dirt)
+    double leafAmount       = 0.6;        // 0..1 autumn: how many leaves lie on the ground (fewer in the ruts; postfx Leaves)
+    double leafFall         = 0.4;        // 0..1 autumn: how many leaves fall around you (postfx DrawLeafFall)
+    double leafWind         = 0.3;        // 0..1 autumn: how hard the wind blows the falling leaves
+    double leafRoost        = 0.7;        // 0..1 autumn: how much of the roost's clods are leaves and sticks
+    int    dirtTexture      = 0;          // the ground's texture: 0 default (Dirt detail's), 1 hardpack (more detail, further
+                                          // out, lit more strongly, patches: postfx Dirt) - was the "Better dirt" toggle;
+                                          // 2 woodchip, 3 rocky (hardpack's, with their own texture and fragments)
     int    headlightColor   = 0;          // the headlight's colour (every bike's): 0 white, 1 amber, 2 rainbow
     bool   headlightEveryBike = true;     // a headlight on every bike around you too, not just yours (found
                                           // by their wheels: lobby_wheels.h)
@@ -230,7 +241,10 @@ struct Config {
     bool   gamerTags        = false;      // the riders' names over their heads (gamertags.h)
     double gamerTagDistance = 60.0;       // m: riders out to this far
     double gamerTagSize     = 1.0;        // 0.5..2: how big
+    bool   gamerTagPlace    = true;       // each rider's place in the race in front of the name (standings.h)
     bool   lapTimer         = false;
+    bool   standings        = false;  // the top ten of the race (standings.h); where: StandingsPlace
+    int    standingsSkin    = 0;      // its look: 0 the default (see-through, no logos), 1 Monster Energy Supercross (broadcasts), 2 Top of the Moto Media
     int    seeThroughDepth  = 1;          // [Debug] SeeThroughDepth=0: see-through draws (trees, the crowd) aren't drawn
                                           // again for their own depth; 2: only those the game writes afresh every frame
                                           // (the crowd, trees' billboards) aren't - only to compare frame rates; trees and
@@ -301,6 +315,9 @@ struct LapTimerPlace {
 };
 LapTimerPlace ReadLapTimerPlace();
 void WriteLapTimerPlace(const LapTimerPlace& place);
+// The standings' panel (Config::standings), the same way.
+LapTimerPlace ReadStandingsPlace();
+void WriteStandingsPlace(const LapTimerPlace& place);
 // Puts the camera and graphics tunables back to their defaults; keys and detection settings are untouched.
 void ResetTunables();
 

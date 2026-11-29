@@ -307,6 +307,7 @@ std::vector<TunableValue> Tunables(const Config& c)
         { L"Leveling",  L"MaxRollCorrectionDeg", c.maxRollCorrectionDeg },
         { L"Leveling",  L"Steadiness",           c.steadiness },
         { L"Leveling",  L"LeanLimiter",          c.leanLimiter },
+        { L"Leveling",  L"KeepFrontInView",      c.keepFrontInView },
         { L"Air",       L"AirLooseness",         c.airLooseness },
         { L"Air",       L"WhipLock",             c.whipLock },
         { L"Look",      L"ControllerLook",       c.controllerLook ? 1.0 : 0.0 },
@@ -361,6 +362,7 @@ std::vector<TunableValue> Tunables(const Config& c)
         { L"Graphics",  L"GroundBrightness",     c.groundBrightness },
         { L"Graphics",  L"DirtColor",            c.dirtColor },
         { L"Graphics",  L"DirtShade",            static_cast<double>(c.dirtShade) },
+        { L"Graphics",  L"TilledDirt",           c.tilledDirt ? 1.0 : 0.0 },
         { L"Graphics",  L"ShadowSoftness",       c.shadowSoftness },
         { L"Graphics",  L"Headlight",            c.headlight },
         { L"Graphics",  L"HeadlightBeamDeg",     c.headlightBeamDeg },
@@ -385,7 +387,8 @@ std::vector<TunableValue> Tunables(const Config& c)
         { L"Graphics",  L"MarksEveryBike",       c.marksEveryBike ? 1.0 : 0.0 },
         { L"Graphics",  L"HeadlightEveryBike",   c.headlightEveryBike ? 1.0 : 0.0 },
         { L"Graphics",  L"HeadlightColor",       static_cast<double>(c.headlightColor) },
-        { L"Graphics",  L"UltraGraphics",        c.ultraGraphics ? 1.0 : 0.0 },
+        { L"Graphics",  L"DirtTexture",          static_cast<double>(c.dirtTexture) },
+        { L"Graphics",  L"UltraGraphics",        c.dirtTexture >= 1 ? 1.0 : 0.0 },  // (hardpack, as older versions read it)
         { L"Graphics",  L"TireDirt",             c.tireDirt },
         { L"Graphics",  L"BikeDirt",             c.bikeDirt },
         { L"Graphics",  L"RiderDirt",            c.riderDirt },
@@ -413,13 +416,20 @@ std::vector<TunableValue> Tunables(const Config& c)
         { L"Weather",   L"Wind",                 c.snowWind },
         { L"Weather",   L"SnowSound",            c.snowSound },
         { L"Weather",   L"SnowTires",            c.snowTires },
+        { L"Weather",   L"LeafAmount",           c.leafAmount },
+        { L"Weather",   L"LeafFall",             c.leafFall },
+        { L"Weather",   L"LeafWind",             c.leafWind },
+        { L"Weather",   L"LeafRoost",            c.leafRoost },
         { L"Other",     L"HideHud",              c.hideHud ? 1.0 : 0.0 },
         { L"Other",     L"HideCursor",           c.hideCursor ? 1.0 : 0.0 },
         { L"Other",     L"DabIndicator",         c.dabIndicator ? 1.0 : 0.0 },
         { L"Other",     L"LapTimer",             c.lapTimer ? 1.0 : 0.0 },
+        { L"Other",     L"Standings",            c.standings ? 1.0 : 0.0 },
+        { L"Other",     L"StandingsSkin",        static_cast<double>(c.standingsSkin) },
         { L"Other",     L"GamerTags",            c.gamerTags ? 1.0 : 0.0 },
         { L"Other",     L"GamerTagDistance",     c.gamerTagDistance },
         { L"Other",     L"GamerTagSize",         c.gamerTagSize },
+        { L"Other",     L"GamerTagPlace",        c.gamerTagPlace ? 1.0 : 0.0 },
         { L"Other",     L"BrakeSqueal",          c.brakeSqueal },
         { L"Other",     L"DirtSlide",            c.dirtSlide },
         { L"Other",     L"DabSticky",            static_cast<double>(c.dabSticky) },
@@ -538,6 +548,7 @@ void CopyTunables(const Config& from, Config& to)
     to.maxRollCorrectionDeg = from.maxRollCorrectionDeg;
     to.steadiness           = from.steadiness;
     to.leanLimiter          = from.leanLimiter;
+    to.keepFrontInView      = from.keepFrontInView;
     to.airLooseness         = from.airLooseness;
     to.whipLock             = from.whipLock;
     to.controllerLook       = from.controllerLook;
@@ -593,6 +604,7 @@ void CopyTunables(const Config& from, Config& to)
     to.groundBrightness     = from.groundBrightness;
     to.dirtColor            = from.dirtColor;
     to.dirtShade            = from.dirtShade;
+    to.tilledDirt           = from.tilledDirt;
     to.shadowMapSize        = from.shadowMapSize;
     to.headlight            = from.headlight;
     to.headlightBeamDeg     = from.headlightBeamDeg;
@@ -617,7 +629,7 @@ void CopyTunables(const Config& from, Config& to)
     to.marksEveryBike       = from.marksEveryBike;
     to.headlightEveryBike   = from.headlightEveryBike;
     to.headlightColor       = from.headlightColor;
-    to.ultraGraphics        = from.ultraGraphics;
+    to.dirtTexture          = from.dirtTexture;
     to.weather              = from.weather;
     to.rainfall             = from.rainfall;
     to.rainWind             = from.rainWind;
@@ -634,6 +646,10 @@ void CopyTunables(const Config& from, Config& to)
     to.snowWind             = from.snowWind;
     to.snowSound            = from.snowSound;
     to.snowTires            = from.snowTires;
+    to.leafAmount           = from.leafAmount;
+    to.leafFall             = from.leafFall;
+    to.leafWind             = from.leafWind;
+    to.leafRoost            = from.leafRoost;
     to.tireDirt             = from.tireDirt;
     to.bikeDirt             = from.bikeDirt;
     to.riderDirt            = from.riderDirt;
@@ -647,9 +663,12 @@ void CopyTunables(const Config& from, Config& to)
     to.hideCursor           = from.hideCursor;
     to.dabIndicator         = from.dabIndicator;
     to.lapTimer             = from.lapTimer;
+    to.standings            = from.standings;
+    to.standingsSkin        = from.standingsSkin;
     to.gamerTags            = from.gamerTags;
     to.gamerTagDistance     = from.gamerTagDistance;
     to.gamerTagSize         = from.gamerTagSize;
+    to.gamerTagPlace        = from.gamerTagPlace;
     to.brakeSqueal          = from.brakeSqueal;
     to.dirtSlide            = from.dirtSlide;
     to.dabSticky            = from.dabSticky;
@@ -771,13 +790,12 @@ void WriteMenuSize(double size)
     WritePrivateProfileStringW(L"Other", L"MenuSize", text, g_path);  // (one key: quick)
 }
 
-LapTimerPlace ReadLapTimerPlace()
+static LapTimerPlace ReadPanelPlace(const wchar_t* key, LapTimerPlace place)
 {
-    LapTimerPlace place;
     if (!g_path[0])
         return place;
     wchar_t buffer[96] = L"";
-    GetPrivateProfileStringW(L"Other", L"LapTimerPlace", L"", buffer, 96, g_path);
+    GetPrivateProfileStringW(L"Other", key, L"", buffer, 96, g_path);
     double x = 0, y = 0, size = 0;
     int pinned = 0;
     if (swscanf_s(buffer, L"%lf,%lf,%lf,%d", &x, &y, &size, &pinned) == 4 && std::isfinite(x) && std::isfinite(y) &&
@@ -790,14 +808,25 @@ LapTimerPlace ReadLapTimerPlace()
     return place;
 }
 
-void WriteLapTimerPlace(const LapTimerPlace& place)
+static void WritePanelPlace(const wchar_t* key, const LapTimerPlace& place)
 {
     if (!g_path[0])
         return;
     wchar_t text[96];
     swprintf_s(text, L"%.4f,%.4f,%.3f,%d", place.x, place.y, place.size, place.pinned ? 1 : 0);
-    WritePrivateProfileStringW(L"Other", L"LapTimerPlace", text, g_path);
+    WritePrivateProfileStringW(L"Other", key, text, g_path);
 }
+
+LapTimerPlace ReadLapTimerPlace() { return ReadPanelPlace(L"LapTimerPlace", LapTimerPlace{}); }
+void WriteLapTimerPlace(const LapTimerPlace& place) { WritePanelPlace(L"LapTimerPlace", place); }
+LapTimerPlace ReadStandingsPlace()
+{
+    LapTimerPlace place;
+    place.x = 0.012;
+    place.y = 0.30;
+    return ReadPanelPlace(L"StandingsPlace", place);
+}
+void WriteStandingsPlace(const LapTimerPlace& place) { WritePanelPlace(L"StandingsPlace", place); }
 
 namespace {
 
@@ -855,6 +884,7 @@ Config ParseConfig(const Config& base)
     c.maxRollCorrectionDeg = ReadDouble(L"Leveling", L"MaxRollCorrectionDeg", c.maxRollCorrectionDeg);
     c.steadiness           = ReadDouble(L"Leveling", L"Steadiness", c.steadiness);
     c.leanLimiter          = Clamp(ReadDouble(L"Leveling", L"LeanLimiter", c.leanLimiter), 0.0, 1.0);
+    c.keepFrontInView      = Clamp(ReadDouble(L"Leveling", L"KeepFrontInView", c.keepFrontInView), 0.0, 1.0);
 
     c.airLooseness     = ReadDouble(L"Air", L"AirLooseness", c.airLooseness);
     c.whipLock         = ReadDouble(L"Air", L"WhipLock", c.whipLock);
@@ -916,6 +946,7 @@ Config ParseConfig(const Config& base)
     c.groundBrightness = ReadDouble(L"Graphics", L"GroundBrightness", c.groundBrightness);
     c.dirtColor = ReadDouble(L"Graphics", L"DirtColor", c.dirtColor);
     c.dirtShade = ReadInt(L"Graphics", L"DirtShade", c.dirtShade);
+    c.tilledDirt = ReadInt(L"Graphics", L"TilledDirt", c.tilledDirt) != 0;
     c.shadowMap        = ReadInt(L"Graphics", L"ShadowMap", c.shadowMap) != 0;
     // Shadow distance in real metres (ShadowDistanceM). The old ShadowDistance was used in the
     // game's own unit, feet, though it said metres: read as that, so it covers what it did.
@@ -968,14 +999,18 @@ Config ParseConfig(const Config& base)
     c.marksEveryBike   = ReadInt(L"Graphics", L"MarksEveryBike", c.marksEveryBike) != 0;
     c.headlightEveryBike = ReadInt(L"Graphics", L"HeadlightEveryBike", c.headlightEveryBike) != 0;
     c.headlightColor   = Clamp(ReadInt(L"Graphics", L"HeadlightColor", c.headlightColor), 0, 2);
-    c.ultraGraphics    = ReadInt(L"Graphics", L"UltraGraphics", c.ultraGraphics) != 0;
+    // The dirt's texture; an ini (or a shared code) from before it was a choice: its Better dirt is hardpack.
+    c.dirtTexture      = ReadInt(L"Graphics", L"DirtTexture", 0);
+    if (c.dirtTexture <= 0 && ReadInt(L"Graphics", L"UltraGraphics", 0) != 0)
+        c.dirtTexture = 1;
+    c.dirtTexture      = Clamp(c.dirtTexture, 0, 3);
     // One weather at a time; an ini from before it was chosen this way: its Snow (any amount it was a
     // slider for: on) or its Rain.
     c.weather          = ReadInt(L"Weather", L"Weather", -1);
     if (c.weather < 0)
         c.weather = ReadDouble(L"Weather", L"Snow", 0.0) > 0.0 ? kWeatherSnow
                   : ReadInt(L"Weather", L"Rain", 0) != 0   ? kWeatherRain : kWeatherNone;
-    c.weather          = Clamp(c.weather, 0, 2);
+    c.weather          = Clamp(c.weather, 0, 3);
     c.rainfall         = Clamp(ReadDouble(L"Weather", L"Rainfall", c.rainfall), 0.0, 1.0);
     c.rainWind         = Clamp(ReadDouble(L"Weather", L"RainWind", c.rainWind), 0.0, 1.0);
     c.wetness          = Clamp(ReadDouble(L"Weather", L"Wetness", c.wetness), 0.0, 1.0);
@@ -991,6 +1026,10 @@ Config ParseConfig(const Config& base)
     c.snowWind         = Clamp(ReadDouble(L"Weather", L"Wind", c.snowWind), 0.0, 1.0);
     c.snowSound        = Clamp(ReadDouble(L"Weather", L"SnowSound", c.snowSound), 0.0, 1.0);
     c.snowTires        = Clamp(ReadDouble(L"Weather", L"SnowTires", c.snowTires), 0.0, 1.0);
+    c.leafAmount       = Clamp(ReadDouble(L"Weather", L"LeafAmount", c.leafAmount), 0.0, 1.0);
+    c.leafFall         = Clamp(ReadDouble(L"Weather", L"LeafFall", c.leafFall), 0.0, 1.0);
+    c.leafWind         = Clamp(ReadDouble(L"Weather", L"LeafWind", c.leafWind), 0.0, 1.0);
+    c.leafRoost        = Clamp(ReadDouble(L"Weather", L"LeafRoost", c.leafRoost), 0.0, 1.0);
     c.tireDirt         = ReadDouble(L"Graphics", L"TireDirt", c.tireDirt);
     c.bikeDirt         = ReadDouble(L"Graphics", L"BikeDirt", c.bikeDirt);
     c.riderDirt        = ReadDouble(L"Graphics", L"RiderDirt", c.riderDirt);
@@ -1004,9 +1043,12 @@ Config ParseConfig(const Config& base)
     c.hideCursor       = ReadInt(L"Other", L"HideCursor", c.hideCursor) != 0;
     c.dabIndicator     = ReadInt(L"Other", L"DabIndicator", c.dabIndicator) != 0;
     c.lapTimer         = ReadInt(L"Other", L"LapTimer", c.lapTimer) != 0;
+    c.standings        = ReadInt(L"Other", L"Standings", c.standings) != 0;
+    c.standingsSkin    = Clamp(ReadInt(L"Other", L"StandingsSkin", c.standingsSkin), 0, 2);
     c.gamerTags        = ReadInt(L"Other", L"GamerTags", c.gamerTags) != 0;
     c.gamerTagDistance = Clamp(ReadDouble(L"Other", L"GamerTagDistance", c.gamerTagDistance), 10.0, 150.0);
     c.gamerTagSize     = Clamp(ReadDouble(L"Other", L"GamerTagSize", c.gamerTagSize), 0.5, 2.0);
+    c.gamerTagPlace    = ReadInt(L"Other", L"GamerTagPlace", c.gamerTagPlace) != 0;
     // (A debug view, kept out of the presets and never written: [Debug] ShadowView=1..4, see Config.)
     c.shadowView       = Clamp(static_cast<int>(GetPrivateProfileIntW(L"Debug", L"ShadowView", 0, g_path)), 0, 4);
     c.seeThroughDepth  = Clamp(static_cast<int>(GetPrivateProfileIntW(L"Debug", L"SeeThroughDepth", 1, g_path)), 0, 2);
