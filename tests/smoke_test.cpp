@@ -13,6 +13,10 @@
 //   --side Camera=2 and HelmetMount=2, the helmet camera on the right side of the helmet, --chest
 //   Camera=2 and HelmetMount=3, the chest mount):
 //     smoke_test.exe bin\x64\Release\opengl32.dll [--custom | --helmet | --side | --chest] [panel.bmp]
+//   --watch (an ini with the first person mod off, [Replay] Enabled=1 and View=1; run with
+//   MXCAM_TEST_WATCHING=1): a rider watched in the game's first person view (only its limbs drawn) and
+//   another drawn whole ahead: from the helmet mount the watched rider's torso and helmet are drawn
+//   in (red and blue in the lower half of the picture). Without MXCAM_TEST_WATCHING: never.
 
 #include <windows.h>
 #include <GL/gl.h>
@@ -188,7 +192,7 @@ int main(int argc, char** argv)
     }
     // --custom: the DLL's mxcam.ini sets CustomCamera=1 and HeadHeight=0.1 (otherwise defaults).
     // --helmet: it sets [Replay] Camera=2 (otherwise defaults); --side also HelmetMount=2.
-    bool custom = false, helmet = false, side = false, chest = false;
+    bool custom = false, helmet = false, side = false, chest = false, watch = false;
     const char* screenshot = nullptr;
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--custom") == 0)
@@ -199,6 +203,8 @@ int main(int argc, char** argv)
             helmet = side = true;
         else if (strcmp(argv[i], "--chest") == 0)
             helmet = chest = true;
+        else if (strcmp(argv[i], "--watch") == 0)
+            watch = true;
         else
             screenshot = argv[i];
     }
@@ -392,6 +398,224 @@ int main(int argc, char** argv)
                 glGetProgramiv(program, 0x8B82 /* GL_LINK_STATUS */, &linked);
                 return linked ? program : 0;
             };
+            if (watch) {
+                printf("A rider watched in the game's first person view, filmed from a helmet mount\n");
+                const GLuint terrain = build(
+                    "uniform mat4 u_modelview; uniform mat4 u_projection; uniform float u_heights;\n"
+                    "void main() { gl_Position = u_projection * u_modelview * gl_Vertex + vec4(u_heights); }");
+                const GLint terrainMv = glGetUniformLocation(terrain, "u_modelview");
+                glGetUniformLocation(terrain, "u_heights");
+                using PFN_BindAttribLocation = void(APIENTRY*)(GLuint, GLuint, const char*);
+                using PFN_GenObjects = void(APIENTRY*)(GLsizei, GLuint*);
+                using PFN_BindObject = void(APIENTRY*)(GLuint);
+                using PFN_BindBuffer = void(APIENTRY*)(GLenum, GLuint);
+                using PFN_BufferData = void(APIENTRY*)(GLenum, ptrdiff_t, const void*, GLenum);
+                using PFN_VertexAttribPointer = void(APIENTRY*)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
+#define PROC(type, name) auto name = reinterpret_cast<type>(p_wglGetProcAddress(#name))
+                PROC(PFN_BindAttribLocation, glBindAttribLocation);
+                PROC(PFN_GenObjects, glGenVertexArrays);
+                PROC(PFN_BindObject, glBindVertexArray);
+                PROC(PFN_GenObjects, glGenBuffers);
+                PROC(PFN_BindBuffer, glBindBuffer);
+                PROC(PFN_BufferData, glBufferData);
+                PROC(PFN_VertexAttribPointer, glVertexAttribPointer);
+                PROC(PFN_BindObject, glEnableVertexAttribArray);
+#undef PROC
+                // The game's rider shader, in short: skinned by one bone a vertex (a_bone), rigid with u_nbones 0;
+                // each piece's own colour (a_color).
+                const char* vertexSource =
+                    "attribute vec3 a_pos; attribute float a_bone; attribute vec3 a_color; varying vec3 v_color;\n"
+                    "uniform mat4 u_modelview; uniform mat4 u_projection; uniform int u_nbones;\n"
+                    "uniform vec3 u_bone_c[9]; uniform mat3 u_bone_r[9]; uniform vec3 u_bone_t[9];\n"
+                    "void main() {\n"
+                    "    vec3 p = a_pos;\n"
+                    "    if (u_nbones > 0) { int b = int(a_bone + 0.5); p = u_bone_r[b] * (a_pos - u_bone_c[b]) + u_bone_t[b]; }\n"
+                    "    v_color = a_color;\n"
+                    "    gl_Position = u_projection * u_modelview * vec4(p, 1.0);\n"
+                    "}";
+                const char* fragmentSource = "varying vec3 v_color; void main() { gl_FragColor = vec4(v_color, 1.0); }";
+                const GLuint vs = glCreateShader(0x8B31), fs = glCreateShader(0x8B30);
+                glShaderSource(vs, 1, &vertexSource, nullptr);
+                glShaderSource(fs, 1, &fragmentSource, nullptr);
+                glCompileShader(vs);
+                glCompileShader(fs);
+                const GLuint riderProgram = glCreateProgram();
+                glAttachShader(riderProgram, vs);
+                glAttachShader(riderProgram, fs);
+                glBindAttribLocation(riderProgram, 0, "a_pos");
+                glBindAttribLocation(riderProgram, 1, "a_bone");
+                glBindAttribLocation(riderProgram, 2, "a_color");
+                glLinkProgram(riderProgram);
+                GLint linked = 0;
+                glGetProgramiv(riderProgram, 0x8B82, &linked);
+                Check(linked && terrain, "the rider shader compiles and links");
+                const GLint rMv = glGetUniformLocation(riderProgram, "u_modelview");
+                const GLint rProj = glGetUniformLocation(riderProgram, "u_projection");
+                const GLint rCount = glGetUniformLocation(riderProgram, "u_nbones");
+                const GLint rCentres = glGetUniformLocation(riderProgram, "u_bone_c");
+                const GLint rRot = glGetUniformLocation(riderProgram, "u_bone_r");
+                const GLint rBones = glGetUniformLocation(riderProgram, "u_bone_t");
+
+                // The rider's bones at rest (a capture's): the torso is bone 8, the only one on the midline.
+                static const float kCentres[27] = { -1.456f, 0.875f, 0.01f, 1.456f, 0.875f, 0.01f,
+                                                    -0.556f, 0.875f, 0.01f, 0.556f, 0.875f, 0.01f,
+                                                    -0.269f, -2.208f, 0.01f, 0.269f, -2.208f, 0.01f,
+                                                    -0.269f, -0.88f, 0.01f, 0.269f, -0.88f, 0.01f,
+                                                    0.0f, -0.88f, 0.01f };
+                // Pieces (vertex: x y z bone r g b): the limbs (green, small, on the forearms); the torso (red)
+                // with a plate out in front of the chest (rest -Z is forward); the helmet (blue, rigid) with a
+                // long peak forward.
+                struct Mesh { GLuint vao = 0; GLsizei count = 0; };
+                const auto MakeMesh = [&](const std::vector<float>& v) {
+                    Mesh m;
+                    GLuint buffers[2];
+                    glGenVertexArrays(1, &m.vao);
+                    glBindVertexArray(m.vao);
+                    glGenBuffers(2, buffers);
+                    glBindBuffer(0x8892, buffers[0]);
+                    glBufferData(0x8892, ptrdiff_t(v.size() * sizeof(float)), v.data(), 0x88E4);
+                    std::vector<GLushort> idx(v.size() / 7);
+                    for (size_t i = 0; i < idx.size(); ++i)
+                        idx[i] = GLushort(i);
+                    glBindBuffer(0x8893, buffers[1]);
+                    glBufferData(0x8893, ptrdiff_t(idx.size() * sizeof(GLushort)), idx.data(), 0x88E4);
+                    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 28, nullptr);
+                    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 28, reinterpret_cast<const void*>(12));
+                    glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 28, reinterpret_cast<const void*>(16));
+                    glEnableVertexAttribArray(0);
+                    glEnableVertexAttribArray(1);
+                    glEnableVertexAttribArray(2);
+                    m.count = GLsizei(idx.size());
+                    glBindVertexArray(0);
+                    return m;
+                };
+                const auto Quad = [](std::vector<float>& v, const float a[3], const float b[3], const float c[3], const float d[3],
+                                     float bone, float r, float g, float bl) {
+                    const float* corners[6] = { a, b, c, a, c, d };
+                    for (const float* p : corners)
+                        v.insert(v.end(), { p[0], p[1], p[2], bone, r, g, bl });
+                };
+                std::vector<float> limbsV, torsoV, helmetV;
+                {
+                    const float a[3] = { -1.6f, 0.8f, 0 }, b[3] = { -1.3f, 0.8f, 0 }, c[3] = { -1.3f, 1.0f, 0 }, d[3] = { -1.6f, 1.0f, 0 };
+                    Quad(limbsV, a, b, c, d, 0, 0, 1, 0);
+                    // The torso: a plate at chest height (1 above the bone), wider than the helmet's peak above it, reaching 7
+                    // forward (the mount sits 2 above the eyes).
+                    const float e[3] = { -2.0f, 0.12f, 0 }, f[3] = { 2.0f, 0.12f, 0 }, g[3] = { 2.0f, 0.12f, -7.0f }, h[3] = { -2.0f, 0.12f, -7.0f };
+                    Quad(torsoV, e, f, g, h, 8, 1, 0, 0);
+                    // The helmet (its own space: x right, y up, -z forward): a peak 5 forward, a little up.
+                    const float i[3] = { -0.3f, 0.2f, 0 }, j[3] = { 0.3f, 0.2f, 0 }, k[3] = { 0.3f, 0.2f, -5.0f }, l[3] = { -0.3f, 0.2f, -5.0f };
+                    Quad(helmetV, i, j, k, l, 0, 0, 0, 1);
+                }
+                const Mesh limbs = MakeMesh(limbsV), torsoMesh = MakeMesh(torsoV), helmetMesh = MakeMesh(helmetV);
+                printf("    (vertex arrays: limbs %u, torso %u, helmet %u)\n", limbs.vao, torsoMesh.vao, helmetMesh.vao);
+                const float n = 0.1f, f = 4000.0f;
+                const float projection[16] = { 0.5625f, 0, 0, 0, 0, 1, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0 };
+                const float turn[9] = { 0, 0, 1, 0, 1, 0, -1, 0, 0 };  // rest -Z to world +X (riding along +X)
+                // A rider's bones, its torso at `at`.
+                const auto Bones = [&](V3 at, float positions[27], float rotations[81]) {
+                    for (int b = 0; b < 9; ++b) {
+                        memcpy(rotations + b * 9, turn, sizeof turn);
+                        const double cx = kCentres[b * 3] - kCentres[24], cy = kCentres[b * 3 + 1] - kCentres[25],
+                                     cz = kCentres[b * 3 + 2] - kCentres[26];
+                        positions[b * 3] = float(at.x - cz);
+                        positions[b * 3 + 1] = float(at.y + cy);
+                        positions[b * 3 + 2] = float(at.z + cx);
+                    }
+                };
+                const auto DrawPiece = [&](const Mesh& m) {
+                    glBindVertexArray(m.vao);
+                    p_glDrawElements(GL_TRIANGLES, m.count, GL_UNSIGNED_SHORT, nullptr);
+                };
+                std::vector<unsigned char> pixels(1600 * 450 * 3);
+                int red = 0, blue = 0, frames = 0;
+                LARGE_INTEGER freq, start, now;
+                QueryPerformanceFrequency(&freq);
+                QueryPerformanceCounter(&start);
+                for (;;) {
+                    QueryPerformanceCounter(&now);
+                    const double t = double(now.QuadPart - start.QuadPart) / freq.QuadPart;
+                    if (t > 1.6)
+                        break;
+                    const V3 watched{ 1000 + 10 * t, 1, 1000 }, ahead{ 1030 + 10 * t, 1, 1000 };
+                    // The game's first person camera: at the watched rider's eyes (1.5 half-spans up and 0.56
+                    // forward of its torso bone), facing +X.
+                    float gameView[16];
+                    MakeView({ watched.x + 0.56 * 1.456, watched.y + 1.5 * 1.456, watched.z }, -90, 0, 0, gameView);
+                    p_glViewport(0, 0, 1600, 900);
+                    p_glClearColor(0, 0, 0, 1);
+                    p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                    p_glEnable(GL_DEPTH_TEST);
+                    p_glDisable(GL_CULL_FACE);
+                    p_glDisable(GL_BLEND);
+                    glUseProgram(terrain);
+                    glUniformMatrix4fv(terrainMv, 1, GL_FALSE, gameView);  // (the camera: nothing drawn)
+                    glUseProgram(riderProgram);
+                    glUniformMatrix4fv(rProj, 1, GL_FALSE, projection);
+                    float positions[27], rotations[81];
+                    // The rider ahead, drawn whole: limbs, torso, then its helmet (rigid) above its torso bone.
+                    Bones(ahead, positions, rotations);
+                    glUniform1i(rCount, 9);
+                    glUniform3fv(rCentres, 9, kCentres);
+                    glUniformMatrix3fv(rRot, 9, GL_FALSE, rotations);
+                    glUniform3fv(rBones, 9, positions);
+                    glUniformMatrix4fv(rMv, 1, GL_FALSE, gameView);
+                    DrawPiece(limbs);
+                    DrawPiece(torsoMesh);
+                    float helmetWorld[16], helmetView[16];
+                    MakeWorld({ ahead.x + 0.2, ahead.y + 2.155, ahead.z }, -90, 0, 0, helmetWorld);
+                    Mul(gameView, helmetWorld, helmetView);
+                    glUniform1i(rCount, 0);
+                    glUniformMatrix4fv(rMv, 1, GL_FALSE, helmetView);
+                    DrawPiece(helmetMesh);
+                    // The watched rider: only its limbs (first person).
+                    Bones(watched, positions, rotations);
+                    glUniform1i(rCount, 9);
+                    glUniform3fv(rCentres, 9, kCentres);
+                    glUniformMatrix3fv(rRot, 9, GL_FALSE, rotations);
+                    glUniform3fv(rBones, 9, positions);
+                    glUniformMatrix4fv(rMv, 1, GL_FALSE, gameView);
+                    DrawPiece(limbs);
+                    if (GetEnvironmentVariableA("MXCAM_TEST_WATCH_DRAWALL", nullptr, 0) > 0)
+                        DrawPiece(torsoMesh);  // (the check of the check: drawn by the game, it shows)
+                    glBindVertexArray(0);
+                    if (t > 1.3) {
+                        // The lower half of the picture (the rider ahead stays in the upper half).
+                        p_glReadBuffer(GL_BACK);
+                        p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                        p_glReadPixels(0, 0, 1600, 450, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+                        for (size_t i = 0; i < pixels.size(); i += 3) {
+                            red += pixels[i] > 128 && pixels[i + 1] < 64 && pixels[i + 2] < 64;
+                            blue += pixels[i + 2] > 128 && pixels[i] < 64 && pixels[i + 1] < 64;
+                        }
+                        ++frames;
+                    }
+                    if (t > 1.5 && GetEnvironmentVariableA("MXCAM_TEST_WATCH_SHOT", nullptr, 0) > 0) {
+                        // (The whole picture, for a look: watch.ppm in the current folder.)
+                        std::vector<unsigned char> all(1600 * 900 * 3);
+                        p_glReadPixels(0, 0, 1600, 900, GL_RGB, GL_UNSIGNED_BYTE, all.data());
+                        if (FILE* out = fopen("watch.ppm", "wb")) {
+                            fprintf(out, "P6 1600 900 255\n");
+                            for (int row = 899; row >= 0; --row)
+                                fwrite(all.data() + row * 1600 * 3, 1, 1600 * 3, out);
+                            fclose(out);
+                        }
+                    }
+                    Swap();
+                    Sleep(5);
+                }
+                printf("    lower half, per frame: %d torso (red) and %d helmet (blue) pixels\n", frames ? red / frames : 0,
+                       frames ? blue / frames : 0);
+                if (GetEnvironmentVariableA("MXCAM_TEST_WATCHING", nullptr, 0) > 0) {
+                    Check(frames > 0 && red / frames > 2000, "the watched rider's torso is drawn in");
+                    Check(frames > 0 && blue / frames > 500, "the watched rider's helmet is drawn in");
+                } else {
+                    // (The rider ahead's chest reaches a few pixels into the lower half by itself.)
+                    Check(frames > 0 && red / frames < 200 && blue / frames < 50, "not watching: nothing is drawn in");
+                }
+                printf(g_failures ? "\n%d check(s) FAILED\n" : "\nAll checks passed\n", g_failures);
+                return g_failures ? 1 : 0;
+            }
             // Like MX Simulator: the terrain shader is the only one with u_heights.
             const GLuint terrain = build(
                 "uniform mat4 u_modelview; uniform mat4 u_projection; uniform float u_heights;\n"

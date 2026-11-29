@@ -1372,6 +1372,7 @@ struct RowDef {
     int Config::*    option = nullptr;     // Choice of three or four: 0 / 1 / 2 (/ 3), instead of flag
     const char*      thirdText = nullptr;  // its third option
     const char*      fourthText = nullptr; // and fourth, if it has one
+    const char*      fifthText = nullptr;  // and fifth
     double Config::* sideNumber = nullptr; // Slider: what it sets instead with the helmet camera on a side mount
     double Config::* chestNumber = nullptr; // and on the chest mount
     bool             clock = false;          // Slider: hours, shown as a time of day (HH:MM)
@@ -1479,12 +1480,20 @@ RowDef Choice4(int tab, const char* section, const char* label, int Config::* op
     return def;
 }
 
+RowDef Choice5(int tab, const char* section, const char* label, int Config::* option, const char* first,
+               const char* second, const char* third, const char* fourth, const char* fifth)
+{
+    RowDef def = Choice4(tab, section, label, option, first, second, third, fourth);
+    def.fifthText = fifth;
+    return def;
+}
+
 // The field a slider sets: per helmet camera mount where it has them.
 double Config::* SliderField(const RowDef& def, const Config& cfg)
 {
-    if (def.chestNumber && cfg.helmetMount == 3)
+    if (def.chestNumber && cfg.replayMount == 3)
         return def.chestNumber;
-    if (def.sideNumber && (cfg.helmetMount == 1 || cfg.helmetMount == 2))
+    if (def.sideNumber && (cfg.replayMount == 1 || cfg.replayMount == 2))
         return def.sideNumber;
     return def.number;
 }
@@ -1787,44 +1796,48 @@ const RowDef kRows[] = {
         .Help("Where depth of field focuses. Auto focuses on the middle of the screen, easing "
               "between distances like an eye."),
     // ======== REPLAY ========
-    Choice3(kTabReplay, "REPLAY CAMERA",   "Camera",               &Config::replayCamera, "GAME", "3RD PERSON", "HELMET")
-        .Help("GAME is the replay's own camera, which faces one way while the rider swivels in front "
-              "of it. 3RD PERSON locks the camera behind the rider. HELMET is a GoPro on the rider's "
-              "helmet, on top or on its side.")
+    Toggle(kTabReplay, "GOPRO CAMERAS",    "GoPro cameras",        &Config::replayCameras)
+        .Help("In replays and races you watch, with the game's camera in first person: a GoPro on the "
+              "rider's helmet or chest. Its own setting: the first person mod doesn't have to be on - "
+              "and can't be: turn it off first.")
         .Col(0),
-    Slider(kTabReplay, "3RD PERSON CAMERA", "Distance behind",      &Config::replayDistance,   0.5,   12.0,  0.1,    1.0,    1, " m")
-        .Help("3rd person replays: how far behind the rider the camera sits. Lower moves it forward, "
-              "closer to the rider."),
-    Slider(kTabReplay, nullptr,           "Height",               &Config::replayHeight,     -0.5,  5.0,   0.05,   1.0,    2, " m")
-        .Help("3rd person replays: how high above the rider the camera sits."),
-    Slider(kTabReplay, nullptr,           "Pitch",                &Config::replayPitchDeg,   -10.0, 45.0,  0.5,    1.0,    1, "\xB0")
-        .Help("3rd person replays: how far the camera looks down. Negative looks up."),
-    Choice4(kTabReplay, "HELMET CAMERA",   "Mount",                &Config::helmetMount, "TOP", "LEFT", "RIGHT", "CHEST")
-        .Help("Helmet replays: TOP mounts the camera on top of the helmet, LEFT and RIGHT on its side, "
-              "CHEST on the rider's chest (it turns with the body, not the head). Each keeps its own "
-              "height, forward and tilt.")
-        .Col(1),
+    Choice4(kTabReplay, nullptr,           "Mount",                &Config::replayMount, "HELMET TOP", "HELMET LEFT",
+            "HELMET RIGHT", "CHEST")
+        .Help("HELMET TOP, LEFT and RIGHT: a GoPro on top of the helmet or on its side. CHEST: on the "
+              "rider's chest (it turns with the body, not the head). Each mount keeps its own height, "
+              "forward and tilt."),
     Slider(kTabReplay, nullptr,           "Mount height",         &Config::helmetHeight,     -1.5,  2.0,   0.01,   1.0,    2, " m")
         .Side(&Config::sideHeight).Chest(&Config::chestHeight)
-        .Help("Helmet replays: how far above the rider's eyes the camera sits (chest mount: above the "
-              "middle of the shoulders, negative is below them)."),
+        .Help("How far above the rider's eyes the camera sits (chest mount: above the middle of the "
+              "shoulders, negative is below them)."),
     Slider(kTabReplay, nullptr,           "Mount forward",        &Config::helmetForward,    -1.5,  1.5,   0.01,   1.0,    2, " m")
         .Side(&Config::sideForward).Chest(&Config::chestForward)
-        .Help("Helmet replays: moves the camera forward (+) or back (-) along the helmet (chest mount: "
-              "how far in front of the shoulders it sits)."),
+        .Help("Moves the camera forward (+) or back (-) along the helmet (chest mount: how far in "
+              "front of the shoulders it sits)."),
     Slider(kTabReplay, nullptr,           "Mount out",            &Config::sideOut,          0.0,   1.5,   0.01,   1.0,    2, " m")
-        .Help("Side-mounted helmet replays: how far out to the side of the head the camera sits. Raise "
-              "it if the camera ends up inside the helmet."),
+        .Help("Side mounts: how far out to the side of the head the camera sits. Raise it if the "
+              "camera ends up inside the helmet."),
     Slider(kTabReplay, nullptr,           "Tilt",                 &Config::helmetTiltDeg,    -30.0, 60.0,  0.5,    1.0,    1, "\xB0")
         .Side(&Config::sideTiltDeg).Chest(&Config::chestTiltDeg)
-        .Help("Helmet replays: how far the camera is angled down from where the helmet faces (below 0, up). More "
+        .Help("How far the camera is angled down from where the helmet faces (below 0, up). More "
               "shows more of the bars and the bike, less shows more of the track ahead."),
     Slider(kTabReplay, nullptr,           "Stabilization",        &Config::helmetSmoothing,  0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
-        .Help("Helmet replays: smooths the camera's rotation, like a GoPro's stabilization. Off shakes "
-              "with every jolt of the rider's head."),
+        .Help("Smooths the camera's rotation, like a GoPro's stabilization. Off shakes with every "
+              "jolt of the rider's head."),
     Slider(kTabReplay, nullptr,           "Horizon lock",         &Config::helmetLevel,      0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
-        .Help("Helmet replays: how much of the rider's lean is taken out of the view. 0% leans with "
-              "the head, 100% keeps the horizon level."),
+        .Help("How much of the rider's lean is taken out of the view. 0% leans with the head, 100% "
+              "keeps the horizon level."),
+    Toggle(kTabReplay, "3RD PERSON LOCK",  "3rd person lock",      &Config::replayThirdLock)
+        .Help("In replays and races you watch, with the game's camera in 3rd person: it faces one way "
+              "while the rider swivels in front of it - this locks it behind the rider instead, like "
+              "the 3rd person view when riding. Its own setting.")
+        .Col(1),
+    Slider(kTabReplay, nullptr,           "Distance behind",      &Config::replayDistance,   0.5,   12.0,  0.1,    1.0,    1, " m")
+        .Help("How far behind the rider the camera sits. Lower moves it forward, closer to the rider."),
+    Slider(kTabReplay, nullptr,           "Height",               &Config::replayHeight,     -0.5,  5.0,   0.05,   1.0,    2, " m")
+        .Help("How high above the rider the camera sits."),
+    Slider(kTabReplay, nullptr,           "Pitch",                &Config::replayPitchDeg,   -10.0, 45.0,  0.5,    1.0,    1, "\xB0")
+        .Help("How far the camera looks down. Negative looks up."),
     // ======== KEYBINDS ========
     KeyRow(kTabKeybinds, "KEYBINDS",       "Open / close this menu",    &Config::menuKey)
         .Help("Opens and closes this menu. Click the key, then press the new one. Esc cancels."),
@@ -2066,6 +2079,10 @@ struct PanelState {
     // Something just changed that only takes effect once the game restarts (the sound mods): saying
     // so, with an OK. restartText: what changed.
     bool   askRestart   = false;
+    // The replay cameras were turned on with the first person mod on: said so in the middle of the
+    // screen, with an OK (they can't be on together).
+    bool   askReplayWarn = false;
+    bool   warnModOn     = false;  // (which: the first person mod asked for, else the replay cameras)
     char   restartText[128] = "";
     // A preset being renamed (its index, -1: none): what's typed so far, and when typing started
     // (the caret blinks from then).
@@ -2455,6 +2472,7 @@ void ClosePanel()
     g_panel.askDefaults = false;
     g_panel.askCopy = false;
     g_panel.askRestart = false;
+    g_panel.askReplayWarn = false;
     g_panel.open = false;
     g_panel.dragging = -1;
     g_panel.listening = -1;
@@ -2697,6 +2715,9 @@ bool WeatherRowHidden(const RowDef& def, const Config& cfg)
                          def.number == &Config::snowTires;
     const bool autumnRow = def.number == &Config::leafAmount || def.number == &Config::leafFall ||
                            def.number == &Config::leafWind || def.number == &Config::leafRoost;
+    // (The GoPro's "Mount out" only on a side mount.)
+    if (def.number == &Config::sideOut && cfg.replayMount != 1 && cfg.replayMount != 2)
+        return true;
     return (rainRow && cfg.weather != kWeatherRain) || (snowRow && cfg.weather != kWeatherSnow) ||
            (autumnRow && cfg.weather != kWeatherAutumn) || (def.option == &Config::standingsSkin && !cfg.standings);
 }
@@ -2891,18 +2912,13 @@ bool RowInactive(const RowDef& def, const Config& cfg)
     // (Controller look and its angle and speed work with the mod off too.)
     const bool lookRow = def.flag == &Config::controllerLook || def.number == &Config::lookSideDeg ||
                          def.number == &Config::lookTurnSpeed;
-    if ((def.tab == kTabFirstPerson || def.tab == kTabLook || def.tab == kTabReplay) && !cfg.enabled &&
-        def.flag != &Config::enabled && !lookRow)
-        return true;  // the first person mod is off (it does the replay cameras too)
-    if (def.tab == kTabReplay && def.number) {  // placement for a replay camera that isn't the one chosen
+    if ((def.tab == kTabFirstPerson || def.tab == kTabLook) && !cfg.enabled && def.flag != &Config::enabled && !lookRow)
+        return true;  // the first person mod is off
+    if (def.tab == kTabReplay && (def.number || def.option)) {  // a replay camera's settings, while it's off
         const bool chase = def.number == &Config::replayDistance || def.number == &Config::replayHeight ||
                            def.number == &Config::replayPitchDeg;
-        if (def.number == &Config::sideOut && cfg.helmetMount != 1 && cfg.helmetMount != 2)
-            return true;
-        return cfg.replayCamera != (chase ? 1 : 2);
+        return chase ? !cfg.replayThirdLock : !cfg.replayCameras;
     }
-    if (def.option == &Config::helmetMount)
-        return cfg.replayCamera != 2;
     if (def.number == &Config::gamerTagDistance || def.number == &Config::gamerTagSize || def.flag == &Config::gamerTagPlace)
         return !cfg.gamerTags;
     if (def.tab == kTabGraphics) {  // the shaders' rows: off with the master switch, or what they refine
@@ -3862,7 +3878,13 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             // A checkbox: red with a white tick when on.
             bool& flag = cfg.*def.flag;
             if (!def.locked && ((hot && in.pressed) || (focused && (in.step || in.activate)))) {
-                SetFlag(flag, !flag);
+                // (The replay cameras not with the first person mod: it has to be turned off first.)
+                if (def.flag == &Config::replayCameras && !flag && cfg.enabled)
+                    OverlayWarnReplays(false);
+                else if (def.flag == &Config::enabled && !flag && cfg.replayCameras)
+                    OverlayWarnReplays(true);
+                else
+                    SetFlag(flag, !flag);
                 if (def.flag == &Config::enabled)
                     camera::Reset();
                 if (def.flag == &Config::dabIndicator && flag) {  // turned on: is the game's Sticky Sit/Dab on?
@@ -3903,8 +3925,8 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
                  waiting ? White(1.0f) : valueColor, 0);
         } else {
             // A choice of two to four: < VALUE > with a bar under it, a segment per option.
-            const char* options[4] = { def.offText, def.onText, def.thirdText, def.fourthText };
-            const int count = def.option ? (def.fourthText ? 4 : def.thirdText ? 3 : 2) : 2;
+            const char* options[5] = { def.offText, def.onText, def.thirdText, def.fourthText, def.fifthText };
+            const int count = def.option ? (def.fifthText ? 5 : def.fourthText ? 4 : def.thirdText ? 3 : 2) : 2;
             const auto Current = [&]() { return def.option ? cfg.*def.option : (cfg.*def.flag ? 1 : 0); };
             const auto Pick = [&](int o) {
                 if (def.option)
@@ -3989,8 +4011,8 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
     // The open dropdown's list, over the rows: a click on an item picks it; anywhere else closes it.
     if (g_panel.dropRow >= 0) {
         const RowDef& d = kRows[g_panel.dropRow];
-        const char* options[4] = { d.offText, d.onText, d.thirdText, d.fourthText };
-        const int count = std::min(g_panel.dropCount, 4);
+        const char* options[5] = { d.offText, d.onText, d.thirdText, d.fourthText, d.fifthText };
+        const int count = std::min(g_panel.dropCount, 5);
         const int current = d.option ? cfg.*d.option : 0;
         const float lx = g_panel.dropX, ly = g_panel.dropY, lw = g_panel.dropW, ih = g_panel.dropItemH;
         RoundedRect(lx - thin, ly - thin, lw + 2 * thin, ih * count + 2 * thin, S(3), kOutline);
@@ -4332,9 +4354,12 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
         } else if (g_panel.tab == kTabOther) {
             const char* status = GameOverlayStatusText();
             snprintf(readout, sizeof readout, "%s", status[0] ? status : "THE GAME'S MENU (ESC) SHOWS A HIDDEN HUD, THE MOUSE A HIDDEN CURSOR");
+        } else if (g_panel.tab == kTabReplay) {
+            // (Replays are looked for only while something would change them.)
+            snprintf(readout, sizeof readout, "%s", cfg.replayCameras || cfg.replayThirdLock || cfg.enabled
+                                                        ? replay::StatusText() : "REPLAYS USE THE GAME'S OWN CAMERA");
         } else if (!cfg.enabled) {
-            snprintf(readout, sizeof readout, "FIRST PERSON MOD IS OFF%s",
-                     g_panel.tab == kTabReplay ? " - REPLAYS USE THE GAME'S OWN CAMERA" : "");
+            snprintf(readout, sizeof readout, "FIRST PERSON MOD IS OFF");
         } else if (g_panel.tab == kTabFirstPerson) {
             char view[96];
             if (cfg.customCamera && !t.bikeTracked)
@@ -5046,6 +5071,82 @@ void BuildRestartNotice(int screenWidth, int screenHeight, const Input& in, doub
         g_panel.askRestart = false;
 }
 
+// The replay cameras turned on with the first person mod on: they can't be on together (OK, Esc and
+// Enter close it; nothing changes).
+void BuildReplayWarning(int screenWidth, int screenHeight, const Input& in, double)
+{
+    static const char* const kLabels[1] = { "OK" };
+    const bool mod = g_panel.warnModOn;
+    const int chosen = BuildQuestion(screenWidth, screenHeight, in, mod ? "FIRST PERSON MOD" : "GOPRO CAMERAS",
+                                     mod ? "Turn off the GoPro cameras first." : "Turn off the first person mod first.",
+                                     "The GoPro cameras can't be on together with the first person mod.",
+                                     mod ? "They're at the top of the REPLAY tab." : "It's at the top of the FIRST PERSON tab.",
+                                     kLabels, 1, false);
+    if (chosen >= 0)
+        g_panel.askReplayWarn = false;
+}
+
+// The same with the menu closed (the hotkey): a card in the middle of the screen for a few seconds.
+struct ClosedWarning {
+    double shownAt = -10;
+    bool   modOn = true;
+};
+ClosedWarning g_closedWarning;
+constexpr double kWarnHold = 3.5, kWarnFade = 0.35;
+
+void BuildClosedWarning(int width, int height, double now)
+{
+    const float s = g_atlasScale;
+    const auto S = [s](float v) { return std::round(v * s); };
+    const double t = now - g_closedWarning.shownAt;
+    const float a = static_cast<float>(Clamp(std::fmin(t / 0.15, (kWarnHold - t) / kWarnFade), 0.0, 1.0));
+    if (a <= 0.0f)
+        return;
+    const bool mod = g_closedWarning.modOn;
+    const char* title = mod ? "TURN OFF THE GOPRO CAMERAS FIRST" : "TURN OFF THE FIRST PERSON MOD FIRST";
+    const char* line1 = "The GoPro cameras can't be on together with the first person mod.";
+    const char* line2 = mod ? "They're at the top of the menu's REPLAY tab." : "It's at the top of the menu's FIRST PERSON tab.";
+    const float titleW = TextWidth(kFontLabel, title, S(2)), w1 = TextWidth(kFontSmall, line1, S(1)),
+                w2 = TextWidth(kFontSmall, line2, S(1));
+    const float padX = S(36), padY = S(24), gap = S(12);
+    const float w = std::round(std::fmax(titleW, std::fmax(w1, w2)) + padX * 2);
+    const float h = std::round(padY * 2 + LineHeight(kFontLabel) + gap + LineHeight(kFontSmall) * 2 + S(4));
+    const float x = std::round((width - w) * 0.5f), y = std::round((height - h) * 0.5f), r = S(14);
+    for (int i = 5; i >= 1; --i) {
+        const float e = S(3.0f * i);
+        RoundedRect(x - e, y - e + S(8), w + 2 * e, h + 2 * e, r + e, Rgba(0, 0, 0, 0.1f * a));
+    }
+    RoundedRect(x - S(2), y - S(2), w + S(4), h + S(4), r + S(2), Faded(Rgba(220, 26, 34, 1.0f), a));
+    RoundedRect(x, y, w, h, r, Faded(Rgba(22, 22, 26, 0.98f), a));
+    float ty = y + padY;
+    Text(kFontLabel, std::round(x + (w - titleW) * 0.5f), ty, title, Faded(Rgba(255, 70, 76, 1.0f), a), S(2));
+    ty += LineHeight(kFontLabel) + gap;
+    Text(kFontSmall, std::round(x + (w - w1) * 0.5f), ty, line1, White(0.92f * a), S(1));
+    ty += LineHeight(kFontSmall) + S(4);
+    Text(kFontSmall, std::round(x + (w - w2) * 0.5f), ty, line2, White(0.7f * a), S(1));
+}
+
+void ClosedWarningFrame(HWND window, double now)
+{
+    if (now - g_closedWarning.shownAt >= kWarnHold || !window)
+        return;
+    RECT client;
+    if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
+        return;
+    const int width = client.right, height = client.bottom;
+    const float scale = std::round(Clamp(std::fmin(height / 1080.0f, width / 1440.0f), 0.6f, 2.0f) * 20.0f) / 20.0f;  // (as the menu's)
+    SavedState saved;
+    SaveState(saved);
+    if (EnsureResources(scale)) {
+        g_batch.clear();
+        g_keepRanges.clear();
+        g_clips.clear();
+        BuildClosedWarning(width, height, now);
+        DrawBatch(width, height);
+    }
+    RestoreState(saved);
+}
+
 // The dab indicator (Config::dabIndicator): bottom right, by the game's speedometer, whether your
 // rider stands on the pegs (red, a rider standing on the bike) or sits or dabs (green, a rider sitting
 // with a foot down), from the game's dab key and settings (dab.cpp).
@@ -5344,7 +5445,9 @@ void LapTimerUpdate(double now)
     // track's gates handed on once it's told.
     const Config& boardCfg = GetConfig();
     // (And for the lap timer: your place in the race on it.)
-    const bool board = boardCfg.standings || (boardCfg.gamerTags && boardCfg.gamerTagPlace) || boardCfg.lapTimer;
+    // (And the replay cameras: whether you're watching - a saved replay or a race you're not in.)
+    const bool board = boardCfg.standings || (boardCfg.gamerTags && boardCfg.gamerTagPlace) || boardCfg.lapTimer ||
+                       boardCfg.replayCameras;
     gamertags::FeedStandings(board);
     // The track the game's recording names: the lap timer takes it (it can't tell a stadium's tracks
     // apart by their start gate).
@@ -6091,6 +6194,18 @@ bool OverlayListeningForKey()
     return g_panel.listening >= 0 || g_panel.renaming >= 0 || g_panel.searchFocus || (g_panel.listenEnded >= 0 && Seconds() - g_panel.listenEnded < 0.5);
 }
 
+void OverlayWarnReplays(bool modTurnedOn)
+{
+    if (g_panel.open) {
+        g_panel.askReplayWarn = true;
+        g_panel.warnModOn = modTurnedOn;
+        g_panel.askChoice = 0;
+    } else {
+        g_closedWarning.shownAt = Seconds();
+        g_closedWarning.modOn = modTurnedOn;
+    }
+}
+
 bool OverlayPanelOpen() { return g_panel.open; }
 
 void OverlayNameTags(NameTag* tags, int count, int width, int height, float dt, bool stateSaved, int depthFunc, bool report)
@@ -6376,6 +6491,7 @@ void OverlayFrame(HDC dc)
             LapTimerFrame(window, now);
             StandingsFrame(window, now);
             StartupHintFrame(window, now);  // (which key opens the menu, for a few seconds after the start)
+            ClosedWarningFrame(window, now);  // (the first person mod's hotkey with the replay cameras on)
             return;
         }
         // (They've found it: the hint goes - its vignette fading under the menu as it opens.)
@@ -6393,6 +6509,8 @@ void OverlayFrame(HDC dc)
         }
     } else if (g_panel.askRestart && focus && escape) {
         g_panel.askRestart = false;  // Esc on the notice: read, the menu stays open
+    } else if (g_panel.askReplayWarn && focus && escape) {
+        g_panel.askReplayWarn = false;  // (the same)
     } else if (g_panel.askDefaults && focus && escape) {
         g_panel.askDefaults = false;  // Esc on the question: nothing reset, the menu stays open
     } else if (g_panel.askCopy && focus && escape) {
@@ -6412,7 +6530,7 @@ void OverlayFrame(HDC dc)
     } else if (g_panel.closeRequest || (focus && g_panel.listening < 0 && g_panel.renaming < 0 && !g_panel.searchFocus &&
                                         !g_panel.setupNameFocus && g_panel.setupRenaming.empty() &&
                                         !g_panel.askSticky && !g_panel.askDefaults && !g_panel.askRestart && !g_panel.askCopy &&
-                                        (menuKey || escape))) {
+                                        !g_panel.askReplayWarn && (menuKey || escape))) {
         g_panel.askSticky = false;
         ClosePanel();
         return;
@@ -6523,14 +6641,16 @@ void OverlayFrame(HDC dc)
         }
         g_menuBegin = g_batch.size();
         g_menuCursor = SIZE_MAX;
-        if (g_panel.askSticky || g_panel.askDefaults || g_panel.askRestart || g_panel.askCopy) {
+        if (g_panel.askSticky || g_panel.askDefaults || g_panel.askRestart || g_panel.askCopy || g_panel.askReplayWarn) {
             // The question takes every click and key; the menu behind it is shown, untouched.
             Input none;
             none.mx = none.my = -1;
             BuildPanel(width, height, none, now);
             g_menuEnd = std::min(g_batch.size(), g_menuCursor);
             ApplyFade();
-            if (g_panel.askRestart)
+            if (g_panel.askReplayWarn)
+                BuildReplayWarning(width, height, in, now);
+            else if (g_panel.askRestart)
                 BuildRestartNotice(width, height, in, now);
             else if (g_panel.askDefaults)
                 BuildDefaultsQuestion(width, height, in, now);

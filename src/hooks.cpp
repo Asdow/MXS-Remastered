@@ -366,7 +366,11 @@ void PollHotkeys()
     if (!GameHasFocus() || OverlayListeningForKey())  // a keybind is being picked: that press is its answer
         return;
 
-    if (toggle) {
+    if (toggle && !cfg.enabled && cfg.replayCameras) {
+        // (Not together with the replay cameras: those have to be turned off first.)
+        OverlayWarnReplays(true);
+        Log("hotkey: helmet cam stays OFF (the GoPro cameras are on)");
+    } else if (toggle) {
         SetEnabled(!cfg.enabled);
         camera::Reset();
         Log("hotkey: helmet cam %s", cfg.enabled ? "ON" : "OFF");

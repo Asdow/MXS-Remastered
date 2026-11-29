@@ -329,14 +329,15 @@ std::vector<TunableValue> Tunables(const Config& c)
         { L"Neck",      L"MaxExtension",         c.maxExtension },
         { L"Neck",      L"NodDegPerMeter",       c.nodDegPerMeter },
         { L"Neck",      L"AccelFilterHz",        c.accelFilterHz },
-        { L"Replay",    L"Camera",               static_cast<double>(c.replayCamera) },
+        { L"Replay",    L"GoProCameras",         c.replayCameras ? 1.0 : 0.0 },
+        { L"Replay",    L"ThirdPersonLock",      c.replayThirdLock ? 1.0 : 0.0 },
+        { L"Replay",    L"GoProMount",           static_cast<double>(c.replayMount) },
         { L"Replay",    L"Distance",             c.replayDistance },
         { L"Replay",    L"Height",               c.replayHeight },
         { L"Replay",    L"PitchDeg",             c.replayPitchDeg },
         { L"Replay",    L"HelmetHeight",         c.helmetHeight },
         { L"Replay",    L"HelmetForward",        c.helmetForward },
         { L"Replay",    L"HelmetTiltDeg",        c.helmetTiltDeg },
-        { L"Replay",    L"HelmetMount",          static_cast<double>(c.helmetMount) },
         { L"Replay",    L"SideHeight",           c.sideHeight },
         { L"Replay",    L"SideForward",          c.sideForward },
         { L"Replay",    L"SideTiltDeg",          c.sideTiltDeg },
@@ -570,14 +571,15 @@ void CopyTunables(const Config& from, Config& to)
     to.maxExtension         = from.maxExtension;
     to.nodDegPerMeter       = from.nodDegPerMeter;
     to.accelFilterHz        = from.accelFilterHz;
-    to.replayCamera         = from.replayCamera;
+    to.replayCameras        = from.replayCameras;
+    to.replayThirdLock      = from.replayThirdLock;
+    to.replayMount          = from.replayMount;
     to.replayDistance       = from.replayDistance;
     to.replayHeight         = from.replayHeight;
     to.replayPitchDeg       = from.replayPitchDeg;
     to.helmetHeight         = from.helmetHeight;
     to.helmetForward        = from.helmetForward;
     to.helmetTiltDeg        = from.helmetTiltDeg;
-    to.helmetMount          = from.helmetMount;
     to.sideHeight           = from.sideHeight;
     to.sideForward          = from.sideForward;
     to.sideTiltDeg          = from.sideTiltDeg;
@@ -910,15 +912,23 @@ Config ParseConfig(const Config& base)
     c.nodDegPerMeter   = ReadDouble(L"Neck", L"NodDegPerMeter", c.nodDegPerMeter);
     c.accelFilterHz    = ReadDouble(L"Neck", L"AccelFilterHz", c.accelFilterHz);
 
-    // Camera replaced ChaseCam (0 / 1), which older files still have.
-    c.replayCamera   = ReadInt(L"Replay", L"Camera", ReadInt(L"Replay", L"ChaseCam", c.replayCamera) != 0 ? 1 : 0);
+    // Older files, read when the newer keys aren't there: Camera (0 game, 1 3rd person, 2 helmet - before it,
+    // ChaseCam 0 / 1) with HelmetMount (0 top, 1 left, 2 right, 3 chest); View (0 the 3rd person lock,
+    // 1-4 the mounts as GoProMount + 1).
+    const int oldCamera = ReadInt(L"Replay", L"Camera", ReadInt(L"Replay", L"ChaseCam", 0) != 0 ? 1 : 0);
+    const int oldMount  = ReadInt(L"Replay", L"HelmetMount", 0);
+    const int oldView   = ReadInt(L"Replay", L"View", -1);
+    const bool oldOn    = ReadInt(L"Replay", L"Enabled", oldCamera != 0 ? 1 : 0) != 0;
+    c.replayThirdLock = ReadInt(L"Replay", L"ThirdPersonLock", oldView >= 0 ? (oldOn && oldView == 0) : oldCamera == 1) != 0;
+    c.replayCameras   = oldOn && oldView != 0 && (oldView >= 0 || oldCamera != 1);
+    c.replayCameras   = ReadInt(L"Replay", L"GoProCameras", c.replayCameras ? 1 : 0) != 0;
+    c.replayMount     = ReadInt(L"Replay", L"GoProMount", oldView >= 1 ? oldView - 1 : oldMount);
     c.replayDistance = ReadDouble(L"Replay", L"Distance", c.replayDistance);
     c.replayHeight   = ReadDouble(L"Replay", L"Height", c.replayHeight);
     c.replayPitchDeg = ReadDouble(L"Replay", L"PitchDeg", c.replayPitchDeg);
     c.helmetHeight    = ReadDouble(L"Replay", L"HelmetHeight", c.helmetHeight);
     c.helmetForward   = ReadDouble(L"Replay", L"HelmetForward", c.helmetForward);
     c.helmetTiltDeg   = ReadDouble(L"Replay", L"HelmetTiltDeg", c.helmetTiltDeg);
-    c.helmetMount     = ReadInt(L"Replay", L"HelmetMount", c.helmetMount);
     c.sideHeight      = ReadDouble(L"Replay", L"SideHeight", c.sideHeight);
     c.sideForward     = ReadDouble(L"Replay", L"SideForward", c.sideForward);
     c.sideTiltDeg     = ReadDouble(L"Replay", L"SideTiltDeg", c.sideTiltDeg);
@@ -1097,11 +1107,10 @@ Config ParseConfig(const Config& base)
     c.replayDistance       = Clamp(c.replayDistance, 0.5, 30.0);
     c.replayHeight         = Clamp(c.replayHeight, -2.0, 15.0);
     c.replayPitchDeg       = Clamp(c.replayPitchDeg, -45.0, 80.0);
-    c.replayCamera         = Clamp(c.replayCamera, 0, 2);
+    c.replayMount          = Clamp(c.replayMount, 0, 3);
     c.helmetHeight         = Clamp(c.helmetHeight, -2.0, 5.0);
     c.helmetForward        = Clamp(c.helmetForward, -3.0, 3.0);
     c.helmetTiltDeg        = Clamp(c.helmetTiltDeg, -30.0, 80.0);
-    c.helmetMount          = Clamp(c.helmetMount, 0, 3);
     c.sideHeight           = Clamp(c.sideHeight, -2.0, 5.0);
     c.sideForward          = Clamp(c.sideForward, -3.0, 3.0);
     c.sideTiltDeg          = Clamp(c.sideTiltDeg, -30.0, 80.0);

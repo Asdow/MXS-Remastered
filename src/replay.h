@@ -6,7 +6,7 @@
 //   third of a second.
 //
 //   While a replay is on, the helmet cam is skipped. The replay is shown the way the game films
-//   it, or (Config::replayCamera) from a camera locked behind the rider, like the game's
+//   it, or (Config::replayThirdLock) from a camera locked behind the rider, like the game's
 //   third-person view when riding, or from a camera mounted on the rider's helmet (on top, or on
 //   its left or right side) or chest, like a GoPro. The rider is found through its skinned mesh: 'u_bone_t' carries the bones' world-space
 //   positions, and 'u_bone_r' their rotations, which give the head's.
@@ -51,6 +51,18 @@ void EndFrame(double contentTime, bool captured);
 
 // As of the last Update().
 Mode Current();
+
+// Once a frame, before Update(): whether you're watching (a saved replay or a race you're not in -
+// gamertags::Watching). In the game's first person view then, the replay cameras' mounts film.
+void SetWatching(bool watching);
+
+// Whether the riders' skeletons and heads are wanted (ObserveSkeleton, ObserveModelview): in a replay
+// of the game's 3rd person camera, or watching with the replay cameras on.
+bool Collecting();
+
+// A GoPro mount filming the rider watched in the game's first person view: the game leaves that rider's
+// torso and helmet out there (it draws only the arms and legs), so they're drawn for it (proc_hooks).
+bool FilmingWatchedRider();
 
 // With the first person mod off (Update() isn't called then): whether view, the frame's raw
 // camera, is the game's replay camera, told the same way Update() tells it. Logs nothing and

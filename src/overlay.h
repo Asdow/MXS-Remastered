@@ -16,6 +16,11 @@ bool OverlayListeningForKey();
 // True while the settings panel is open (the controller is read then, for binding its looks).
 bool OverlayPanelOpen();
 
+// The first person mod and the replay cameras can't be on together: says which to turn off first,
+// in the middle of the screen (a notice with an OK over the menu while it's open, else a card for a
+// few seconds). modTurnedOn: the first person mod was asked for (the hotkey), else the replay cameras.
+void OverlayWarnReplays(bool modTurnedOn);
+
 // Gamer tags (postfx.cpp, GamerTagsNow): names onto the window, each at a place on it (pixels from its top
 // left, the middle of its bottom edge) and a depth (normalized device z): hidden by what's in front.
 // stateSaved: the caller puts the game's GL state back (but for the depth test's function, depthFunc: put back here; 0: not known, asked).

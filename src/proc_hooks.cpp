@@ -707,8 +707,12 @@ bool StandsDown(const Config& cfg)
     return down;
 }
 bool LookOnly(const Config& cfg) { return (!cfg.enabled || StandsDown(cfg)) && cfg.controllerLook; }
-// Whether the frame's view may be corrected at all (the mod, or the look keys alone).
-bool Correcting(const Config& cfg) { return (cfg.enabled && !StandsDown(cfg)) || LookOnly(cfg); }
+// Whether the frame's view may be corrected at all (the mod, the look keys alone, or the replay cameras -
+// their own setting, the first person mod off).
+bool Correcting(const Config& cfg)
+{
+    return (cfg.enabled && !StandsDown(cfg)) || LookOnly(cfg) || cfg.replayCameras || cfg.replayThirdLock;
+}
 
 // A rotation-only view drawn before the camera is known this frame: if it is the closest yet to
 // the last camera rotation (the sky), preview this frame's orientation from it. Anything further
@@ -717,8 +721,8 @@ void ConsiderSkyRotation(const double view[16])
 {
     if (g_camera.capturedThisFrame || !g_camera.haveCorrection)
         return;
-    const bool lookOnly = LookOnly(GetConfig());
-    const bool replay = !lookOnly && replay::Corrects(replay::Current());
+    const bool replay = replay::Corrects(replay::Current());
+    const bool lookOnly = !replay && LookOnly(GetConfig());
     const double angle = replay ? replay::AngleToCameraDeg(view)
                        : lookOnly ? camera::LookOnlyAngleToLastDeg(view) : camera::AngleToLastCameraDeg(view);
     if (g_camera.havePreview && std::fabs(angle - g_camera.skyAngle) < 0.01)
@@ -795,7 +799,8 @@ const GLfloat* CorrectModelview(GLuint program, GLint location, GLsizei count, G
     // The mod off and the look keys not turning the view: once the camera has been seen this frame
     // there's nothing more to do (the sky only matters before it, the bike tracker is off) - skipped
     // before the lookups, as this runs for every draw.
-    if (lookOnly && g_camera.capturedThisFrame && !g_camera.haveCorrection)
+    // (Nor with the first person mod off - the replay cameras on, not in a replay: nothing to do.)
+    if ((lookOnly || !cfg.enabled) && g_camera.capturedThisFrame && !g_camera.haveCorrection)
         return value;
 
     AcquireSRWLockShared(&g_lock);
@@ -814,7 +819,27 @@ const GLfloat* CorrectModelview(GLuint program, GLint location, GLsizei count, G
         for (int i = 0; i < 16; ++i)
             view[i] = value[i];
         g_camera.capturedThisFrame = true;
-        if (lookOnly) {
+        // A replay (or a race watched) first: the replay cameras' (their own setting) - or, the first person
+        // mod on, the game's own replay camera left as it is (it sits replays out). Then the look keys alone,
+        // then the first person mod.
+        replay::Mode replayMode = replay::Mode::Off;
+        const replay::Mode replayBefore = replay::Current();
+        // (Tests: MXCAM_TEST_WATCHING - watching, without a recording to tell it by.)
+        static const bool testWatching = GetEnvironmentVariableA("MXCAM_TEST_WATCHING", nullptr, 0) > 0;
+        replay::SetWatching(testWatching || gamertags::Watching());
+        if (cfg.replayCameras || cfg.replayThirdLock || cfg.enabled)
+            replayMode = replay::Update(view, camera::ContentTime(), g_camera.correction, g_camera.rotationOnly);
+        if (replayMode != replay::Mode::Off) {
+            // A replay: the helmet cam and the bike tracker sit it out.
+            if (replayBefore == replay::Mode::Off)
+                bike::Reset();
+            g_camera.haveCorrection = replay::Corrects(replayMode);
+            if (g_camera.haveCorrection)
+                NoteCorrectedCamera(view);
+            char text[256];
+            replay::Describe(text, sizeof text);
+            DumpCall("^ CAMERA  %s", text);
+        } else if (lookOnly) {
             // The mod off: the look keys alone turn the game's camera (never a replay's).
             g_camera.haveCorrection = !replay::LooksLikeReplay(view, camera::ContentTime()) &&
                                       camera::LookOnlyUpdate(view, g_camera.correction);
@@ -828,19 +853,7 @@ const GLfloat* CorrectModelview(GLuint program, GLint location, GLsizei count, G
             } else {
                 DumpCall("^ CAMERA  look only (first person mod off): looking ahead, untouched");
             }
-        } else if (const replay::Mode before = replay::Current(),
-                   mode = replay::Update(view, camera::ContentTime(), g_camera.correction, g_camera.rotationOnly);
-                   mode != replay::Mode::Off) {
-            // A replay: the helmet cam and the bike tracker sit it out.
-            if (before == replay::Mode::Off)
-                bike::Reset();
-            g_camera.haveCorrection = replay::Corrects(mode);
-            if (g_camera.haveCorrection)
-                NoteCorrectedCamera(view);
-            char text[256];
-            replay::Describe(text, sizeof text);
-            DumpCall("^ CAMERA  %s", text);
-        } else {
+        } else if (cfg.enabled && !StandsDown(cfg)) {
             bike::BeginFrame(view);
             g_camera.haveCorrection = camera::Update(view, g_camera.correction) &&
                                       camera::RotationCorrection(g_camera.rotationOnly);
@@ -1394,7 +1407,7 @@ const GLfloat* NoteSkinnedView(GLuint program, GLint location, GLsizei count, GL
     SkinnedProgram* skin = value ? FindSkinned(program) : nullptr;
     if (!skin || location != skin->modelviewLoc || location < 0 || count != 1 || transpose)
         return uploaded;
-    if (replay::Current() != replay::Mode::Off && replay::ObserveModelview(value, scratch)) {
+    if (replay::Collecting() && replay::ObserveModelview(value, scratch)) {
         uploaded = scratch;
         DumpCall("^ HELMET  the followed rider's head, held still under the helmet camera");
     }
@@ -1591,9 +1604,423 @@ void SetArmFade(const SkinnedProgram& skin, bool complete)
     }
 }
 
+// ---- The rider watched from a GoPro mount, in the game's first person view ------------------------
+// There the game draws only the watched rider's arms and legs: its torso pieces and its helmet are
+// left out (as yours in first person), and a camera on the helmet or the chest would look down at
+// nothing. So every skinned draw call of any rider is kept (WatchPiece: its vertex array and draw, its
+// bones' rest positions, and which others it's drawn with - a whole rider's pieces share one set of
+// bones), and each rider's helmet (the rigid draw right after its body, above its torso) with where it
+// sits on the torso. The watched rider's pieces left out are drawn with its own bones (matched by rest
+// position, as DrawRealBodyAlong), and a helmet learnt from a rider in the same gear on its torso.
+// Only then: never while you ride (the first person mod's "Hide torso & head" is untouched).
+struct WatchPiece {
+    DeferredCaster     caster;
+    int                count = 0;
+    GLfloat            centre[kMaxBones * 3] = {};
+    unsigned long long mates = 0;     // the pieces drawn with it (the same bones), as bits
+    GLuint             gear[8] = {}, texture[8] = {};  // its texture on unit 0 for each gear seen (the group's first piece's)
+    int                gears = 0;
+};
+std::vector<WatchPiece> g_watchPieces;
+constexpr size_t kMaxWatchPieces = 64;
+struct WatchHelmet {
+    DeferredCaster caster;
+    GLuint         gear = 0;
+    double         sum[16] = {};       // its place on the torso bone (bone -> helmet), summed over samples
+    int            samples = 0;
+};
+std::vector<WatchHelmet> g_watchHelmets;
+constexpr size_t kMaxWatchHelmets = 32;
+constexpr int    kHelmetSamples = 120;  // averaged over (riders look about: the average looks ahead)
+struct WatchGroup {
+    bool               open = false;
+    unsigned           frame = 0;
+    GLuint             program = 0;
+    GLfloat            sig[3] = {};      // its first bone's place: the same for all its pieces
+    unsigned long long pieces = 0;
+    GLuint             gear = 0;
+    bool               watched = false;  // the camera in its head: the rider watched
+    bool               helmetLooked = false;
+    double             torso[16] = {};   // its torso bone (rotation, place)
+    double             halfSpan = 0;
+};
+WatchGroup         g_watchGroup;
+unsigned           g_watchFrame = 0;
+unsigned long long g_watchedLast = 0, g_watchedNow = 0;  // the watched rider's pieces drawn last frame, this frame
+unsigned           g_watchFilled = 0;                     // the frame they were last drawn along
+bool               g_watchLogged = false;
+
+DeferredCaster MakeCaster(const DrawCall& draw, GLint modelviewLoc, GLint projectionLoc);
+void Replay(const DrawCall& draw);
+bool StaticBuffers(const DrawCall& draw);
+
+// glBindTexture as the driver has it (ours follows the game's bindings: g_boundTextures).
+void BindTextureReal(GLuint texture)
+{
+    using PFN_BindTexture2 = void(APIENTRY*)(GLenum, GLuint);
+    static PFN_BindTexture2 bind = reinterpret_cast<PFN_BindTexture2>(GetRealGLFunction("glBindTexture"));
+    if (bind)
+        bind(GL_TEXTURE_2D, texture);
+}
+
+// Column-major 4 x 4: out = a b; and an affine (rotation + place) matrix's inverse.
+void WatchMul(const double a[16], const double b[16], double out[16])
+{
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r) {
+            double sum = 0;
+            for (int k = 0; k < 4; ++k)
+                sum += a[k * 4 + r] * b[c * 4 + k];
+            out[c * 4 + r] = sum;
+        }
+}
+bool WatchInverse(const double m[16], double out[16])
+{
+    const double det = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
+    if (std::fabs(det) < 1e-12)
+        return false;
+    const double inv = 1.0 / det;
+    out[0] = (m[5] * m[10] - m[9] * m[6]) * inv;
+    out[4] = -(m[4] * m[10] - m[8] * m[6]) * inv;
+    out[8] = (m[4] * m[9] - m[8] * m[5]) * inv;
+    out[1] = -(m[1] * m[10] - m[9] * m[2]) * inv;
+    out[5] = (m[0] * m[10] - m[8] * m[2]) * inv;
+    out[9] = -(m[0] * m[9] - m[8] * m[1]) * inv;
+    out[2] = (m[1] * m[6] - m[5] * m[2]) * inv;
+    out[6] = -(m[0] * m[6] - m[4] * m[2]) * inv;
+    out[10] = (m[0] * m[5] - m[4] * m[1]) * inv;
+    for (int r = 0; r < 3; ++r)
+        out[12 + r] = -(out[r] * m[12] + out[4 + r] * m[13] + out[8 + r] * m[14]);
+    out[3] = out[7] = out[11] = 0;
+    out[15] = 1;
+    return true;
+}
+
+// glActiveTexture as the driver has it (loaded here if the game hasn't called it yet).
+void ActiveTextureReal(int unit)
+{
+    if (!real_glActiveTexture)
+        real_glActiveTexture = reinterpret_cast<PFN_ActiveTexture>(GetRealGLFunction("glActiveTexture"));
+    if (real_glActiveTexture)
+        real_glActiveTexture(kTexture0Unit + static_cast<GLenum>(unit));
+}
+
+int Bits(unsigned long long v)
+{
+    int n = 0;
+    for (; v; v &= v - 1)
+        ++n;
+    return n;
+}
+
+void CloseWatchGroup()
+{
+    WatchGroup& g = g_watchGroup;
+    if (!g.open)
+        return;
+    g.open = false;
+    for (size_t i = 0; i < g_watchPieces.size(); ++i)
+        if (g.pieces & (1ull << i))
+            g_watchPieces[i].mates |= g.pieces;
+}
+
+// The torso bone (the highest on the body's midline) as a frame: bone -> world. False if none.
+bool TorsoFrame(const SkinnedProgram& skin, int bones, double out[16], double* halfSpan)
+{
+    double span = 0;
+    for (int b = 0; b < bones; ++b)
+        span = std::max(span, std::fabs(double(skin.centre[b * 3])));
+    int torso = -1;
+    for (int b = 0; b < bones; ++b)
+        if (std::fabs(skin.centre[b * 3]) <= 0.05 * span && (torso < 0 || skin.centre[b * 3 + 1] > skin.centre[torso * 3 + 1]))
+            torso = b;
+    if (span < 1e-3 || torso < 0)
+        return false;
+    const GLfloat* r = skin.rotation + torso * 9;
+    for (int c = 0; c < 3; ++c)
+        for (int k = 0; k < 3; ++k)
+            out[c * 4 + k] = skin.transposed ? r[k * 3 + c] : r[c * 3 + k];
+    out[3] = out[7] = out[11] = 0;
+    for (int k = 0; k < 3; ++k)
+        out[12 + k] = skin.position[torso * 3 + k];
+    out[15] = 1;
+    *halfSpan = span;
+    return true;
+}
+
+// Re-squares an averaged rotation (columns 0-2 of m): x, then y against it, z from both.
+void Orthonormalize(double m[16])
+{
+    double* x = m;
+    double* y = m + 4;
+    double* z = m + 8;
+    const auto Norm = [](double* v) {
+        const double l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (l > 1e-9)
+            for (int k = 0; k < 3; ++k)
+                v[k] /= l;
+    };
+    Norm(x);
+    const double d = x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+    for (int k = 0; k < 3; ++k)
+        y[k] -= d * x[k];
+    Norm(y);
+    z[0] = x[1] * y[2] - x[2] * y[1];
+    z[1] = x[2] * y[0] - x[0] * y[2];
+    z[2] = x[0] * y[1] - x[1] * y[0];
+}
+
+// The watched rider's left-out pieces and its helmet, drawn right before its first piece this frame.
+void DrawWatchedRest(SkinnedProgram& skin, int current)
+{
+    if (!real_glBindVertexArray || !real_glUniform1i)
+        return;
+    // (The draw calls as the driver has them: loaded by the terrain's and the shadows' code, maybe not yet.)
+    if (!real_glDrawElements)
+        real_glDrawElements = reinterpret_cast<PFN_DrawElements>(GetRealGLFunction("glDrawElements"));
+    if (!real_glDrawArrays)
+        real_glDrawArrays = reinterpret_cast<PFN_DrawArrays>(GetRealGLFunction("glDrawArrays"));
+    unsigned long long want = 0;
+    const unsigned long long drawn = g_watchedLast ? g_watchedLast : (1ull << current);
+    for (size_t i = 0; i < g_watchPieces.size(); ++i)
+        if (drawn & (1ull << i))
+            want |= g_watchPieces[i].mates;
+    want &= ~drawn;
+    const double same = 1e-3 * 3.2808;
+    const GLuint gear = g_watchGroup.gear;
+    int pieces = 0;
+    GLfloat centre[kMaxBones * 3], position[kMaxBones * 3], rotation[kMaxBones * 9];
+    for (size_t i = 0; i < g_watchPieces.size(); ++i) {
+        if (!(want & (1ull << i)))
+            continue;
+        const WatchPiece& piece = g_watchPieces[i];
+        if (piece.count <= 0 || piece.count > kMaxBones)
+            continue;
+        const auto element = g_elementBuffers.find(piece.caster.vao);
+        if (piece.caster.program != g_program || (piece.caster.draw.kind != DrawCall::Arrays &&
+            (element == g_elementBuffers.end() || element->second != piece.caster.elementBuffer)))
+            continue;  // (another shader, or its vertex array was given other indices since)
+        bool all = true;
+        for (int b = 0; b < piece.count && all; ++b) {
+            const GLfloat* c = piece.centre + b * 3;
+            bool found = false;
+            for (int k = 0; k < skin.bones && !found; ++k) {
+                const GLfloat* o = skin.centre + k * 3;
+                if (std::fabs(o[0] - c[0]) + std::fabs(o[1] - c[1]) + std::fabs(o[2] - c[2]) > same)
+                    continue;
+                found = true;
+                std::copy(o, o + 3, centre + b * 3);
+                std::copy(skin.position + k * 3, skin.position + k * 3 + 3, position + b * 3);
+                std::copy(skin.rotation + k * 9, skin.rotation + k * 9 + 9, rotation + b * 9);
+            }
+            all = found;
+        }
+        if (!all)
+            continue;
+        // Its texture in this rider's gear, if it was seen in it; else this piece's (the same gear).
+        GLuint texture = g_boundTextures[0];
+        for (int k = 0; k < piece.gears; ++k)
+            if (piece.gear[k] == gear)
+                texture = piece.texture[k];
+        if (texture != g_boundTextures[0]) {
+            ActiveTextureReal(0);
+            BindTextureReal(texture);
+        }
+        UploadSkinnedVectors(skin.centreLoc, piece.count, centre, skin.positionArb);
+        UploadSkinnedVectors(skin.positionLoc, piece.count, position, skin.positionArb);
+        UploadSkinnedRotations(skin.rotationLoc, piece.count, skin.transposed, rotation, skin.rotationArb);
+        real_glUniform1i(skin.countLoc, piece.count);
+        real_glBindVertexArray(piece.caster.vao);
+        Replay(piece.caster.draw);
+        if (texture != g_boundTextures[0]) {
+            BindTextureReal(g_boundTextures[0]);
+            ActiveTextureReal(g_activeUnit);
+        }
+        ++pieces;
+    }
+
+    // The helmet: one learnt in this rider's gear (else the latest learnt), on its torso.
+    const WatchHelmet* helmet = nullptr;
+    for (const WatchHelmet& h : g_watchHelmets)
+        if (h.samples >= 10 && (!helmet || h.gear == gear))
+            helmet = &h;
+    bool helmetDrawn = false;
+    const PFN_UniformMatrix4fv upload = real_glUniformMatrix4fv ? real_glUniformMatrix4fv : real_glUniformMatrix4fvARB;
+    if (helmet && upload && skin.modelviewLoc >= 0) {
+        const auto element = g_elementBuffers.find(helmet->caster.vao);
+        if (helmet->caster.program == g_program && (helmet->caster.draw.kind == DrawCall::Arrays ||
+            (element != g_elementBuffers.end() && element->second == helmet->caster.elementBuffer))) {
+            double rel[16], model[16], view[16], modelview[16];
+            for (int k = 0; k < 16; ++k)
+                rel[k] = helmet->sum[k] / helmet->samples;
+            Orthonormalize(rel);
+            rel[3] = rel[7] = rel[11] = 0;
+            rel[15] = 1;
+            WatchMul(g_watchGroup.torso, rel, model);
+            for (int k = 0; k < 16; ++k)
+                view[k] = skin.usedView[k];
+            WatchMul(view, model, modelview);
+            GLfloat mv[16];
+            for (int k = 0; k < 16; ++k)
+                mv[k] = static_cast<GLfloat>(modelview[k]);
+            real_glUniform1i(skin.countLoc, 0);
+            upload(skin.modelviewLoc, 1, GL_FALSE, mv);
+            real_glBindVertexArray(helmet->caster.vao);
+            bool switched = false;
+            for (int u = 0; u < kTrackedUnits; ++u)
+                if (helmet->caster.textures[u] != g_boundTextures[u]) {
+                    ActiveTextureReal(u);
+                    BindTextureReal(helmet->caster.textures[u]);
+                    switched = true;
+                }
+            Replay(helmet->caster.draw);
+            for (int u = 0; u < kTrackedUnits; ++u)
+                if (helmet->caster.textures[u] != g_boundTextures[u]) {
+                    ActiveTextureReal(u);
+                    BindTextureReal(g_boundTextures[u]);
+                }
+            if (switched)
+                ActiveTextureReal(g_activeUnit);
+            upload(skin.modelviewLoc, 1, GL_FALSE, skin.usedView);
+            helmetDrawn = true;
+        }
+    }
+    if (pieces || helmetDrawn) {
+        // The game's own again: its vertex array, its bones and their count for this draw.
+        real_glBindVertexArray(g_vao);
+        UploadSkinnedVectors(skin.centreLoc, skin.centres, skin.centre, skin.positionArb);
+        UploadSkinnedVectors(skin.positionLoc, skin.positions, skin.position, skin.positionArb);
+        UploadSkinnedRotations(skin.rotationLoc, skin.rotations, skin.transposed, skin.rotation, skin.rotationArb);
+        real_glUniform1i(skin.countLoc, skin.bones);
+    }
+    if (!g_watchLogged) {
+        g_watchLogged = true;
+        Log("replay: the watched rider in the game's first person view: %d piece(s) of its body drawn in (it drew %d), %s "
+            "(%zu pieces and %zu helmets learnt from riders drawn whole)",
+            pieces, Bits(drawn), helmetDrawn ? "and a helmet" : "no helmet yet", g_watchPieces.size(), g_watchHelmets.size());
+    }
+    DumpCall("^ WATCHED RIDER  %d left-out piece(s) drawn in, %s", pieces, helmetDrawn ? "and its helmet" : "no helmet");
+}
+
+// Every draw of a skinned program while a GoPro mount may film the game's first person view: a rider's
+// piece (complete: its bones) kept and grouped, or the rigid draw after a rider (its helmet) learnt.
+void WatchNoteDraw(SkinnedProgram& skin, bool complete, const DrawCall& draw)
+{
+    if (g_watchFrame != g_frameNumber) {
+        CloseWatchGroup();
+        g_watchFrame = g_frameNumber;
+        g_watchedLast = g_watchedNow;
+        g_watchedNow = 0;
+    }
+    WatchGroup& g = g_watchGroup;
+    const int bones = skin.bones;
+    if (complete) {
+        const GLfloat* sig = skin.position;
+        if (!g.open || g.program != g_program || sig[0] != g.sig[0] || sig[1] != g.sig[1] || sig[2] != g.sig[2]) {
+            CloseWatchGroup();
+            g = WatchGroup{};
+            g.open = true;
+            g.frame = g_frameNumber;
+            g.program = g_program;
+            std::copy(sig, sig + 3, g.sig);
+            g.gear = g_boundTextures[0];
+            bool hidden[kMaxBones];
+            double rest[3], size = 0;
+            g.watched = OwnTorso(skin, bones, hidden, rest, &size);
+            if (!TorsoFrame(skin, bones, g.torso, &g.halfSpan))
+                g.open = false;
+        }
+        if (!g.open)
+            return;
+        // The piece, kept (once).
+        int index = -1;
+        const auto element = g_elementBuffers.find(g_vao);
+        const GLuint elements = element != g_elementBuffers.end() ? element->second : 0;
+        for (size_t i = 0; i < g_watchPieces.size() && index < 0; ++i) {
+            const DeferredCaster& c = g_watchPieces[i].caster;
+            if (c.program == g_program && c.vao == g_vao && c.elementBuffer == elements && c.draw.kind == draw.kind &&
+                c.draw.mode == draw.mode && c.draw.count == draw.count && c.draw.type == draw.type &&
+                c.draw.indices == draw.indices && c.draw.first == draw.first)
+                index = static_cast<int>(i);
+        }
+        if (index < 0 && g_watchPieces.size() < kMaxWatchPieces && StaticBuffers(draw)) {
+            g_watchPieces.emplace_back();
+            WatchPiece& piece = g_watchPieces.back();
+            piece.caster = MakeCaster(draw, skin.modelviewLoc, -1);
+            piece.count = bones;
+            std::copy(skin.centre, skin.centre + bones * 3, piece.centre);
+            index = static_cast<int>(g_watchPieces.size()) - 1;
+        }
+        if (index < 0)
+            return;
+        WatchPiece& piece = g_watchPieces[static_cast<size_t>(index)];
+        if (!g.watched) {  // (its texture in this gear: from riders drawn whole)
+            int k = 0;
+            while (k < piece.gears && piece.gear[k] != g.gear)
+                ++k;
+            if (k == piece.gears && piece.gears < 8)
+                ++piece.gears;
+            if (k < 8) {
+                piece.gear[k] = g.gear;
+                piece.texture[k] = g_boundTextures[0];
+            }
+        }
+        g.pieces |= 1ull << index;
+        if (g.watched && replay::FilmingWatchedRider()) {
+            if (g_watchFilled != g_frameNumber) {
+                g_watchFilled = g_frameNumber;
+                DrawWatchedRest(skin, index);
+            }
+            g_watchedNow |= 1ull << index;
+        }
+        return;
+    }
+    // A rigid draw: the first one right after a rider's body, above its torso - its helmet.
+    if (bones != 0 || !skin.haveView || !g.open || g.helmetLooked || g.program != g_program || g.watched || !g_haveLobbyView)
+        return;
+    g.helmetLooked = true;
+    double raw[16], inverseView[16], model[16];
+    for (int k = 0; k < 16; ++k)
+        raw[k] = skin.rawView[k];
+    if (!WatchInverse(g_lobbyView, inverseView))
+        return;
+    WatchMul(inverseView, raw, model);
+    // Above the torso bone (bike parts sit below it) and near it, turned as it is (side to side).
+    const double* t = g.torso;
+    const double d[3] = { model[12] - t[12], model[13] - t[13], model[14] - t[14] };
+    const double up = d[0] * t[4] + d[1] * t[5] + d[2] * t[6];
+    const double away = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    const double align = model[0] * t[0] + model[1] * t[1] + model[2] * t[2];
+    if (up < 0.5 * g.halfSpan || away > 2.5 * g.halfSpan || align < 0.4)
+        return;
+    WatchHelmet* helmet = nullptr;
+    for (WatchHelmet& h : g_watchHelmets)
+        if (h.gear == g.gear)
+            helmet = &h;
+    if (!helmet) {
+        if (g_watchHelmets.size() >= kMaxWatchHelmets || !StaticBuffers(draw))
+            return;
+        g_watchHelmets.emplace_back();
+        helmet = &g_watchHelmets.back();
+        helmet->gear = g.gear;
+        helmet->caster = MakeCaster(draw, skin.modelviewLoc, -1);
+        Log("replay: learnt a rider's helmet (%d indices, %.2f half-spans above its torso bone) for the watched rider's view",
+            draw.count, up / g.halfSpan);
+    }
+    if (helmet->samples >= kHelmetSamples)
+        return;
+    double inverseTorso[16], rel[16];
+    if (!WatchInverse(g.torso, inverseTorso))
+        return;
+    WatchMul(inverseTorso, model, rel);
+    for (int k = 0; k < 16; ++k)
+        helmet->sum[k] += rel[k];
+    ++helmet->samples;
+}
+
 // Right before each draw: for your own rider, swap in the hidden torso; otherwise make sure the
 // program holds the game's own bones again.
-void PrepareSkinnedDraw()
+void PrepareSkinnedDraw(const DrawCall& draw)
 {
     SkinnedProgram* skin = FindSkinned(g_program);
     if (!skin || skin->centreLoc < 0 || skin->positionLoc < 0 || skin->rotationLoc < 0)
@@ -1606,9 +2033,12 @@ void PrepareSkinnedDraw()
         static const GLfloat zero[3] = { 0, 0, 0 }, identity[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
         postfx::NoteSkeleton(g_program, zero, zero, identity, false, 1, skin->rawView);
     }
+    // (A GoPro mount watching the game's first person view: the watched rider's left-out pieces.)
+    if (replay::Collecting())
+        WatchNoteDraw(*skin, complete, draw);
     if (!complete && !skin->positionEdited && !skin->rotationEdited)
         return;
-    if (complete && replay::Current() != replay::Mode::Off)  // the helmet camera rides on the skeleton
+    if (complete && replay::Collecting())  // the helmet camera rides on the skeleton
         replay::ObserveSkeleton(skin->centre, skin->position, skin->rotation, skin->transposed, bones);
     if (complete)  // your rider (the headlight) and your bike's wheels (tire marks, tire dirt)
         postfx::NoteSkeleton(g_program, skin->centre, skin->position, skin->rotation, skin->transposed, bones,
@@ -7947,7 +8377,7 @@ bool NoteDrawInner(const DrawCall& draw, bool timed)
                 postfx::NoteDrawAfterScene(g_program);
         }
         Part(1);
-        PrepareSkinnedDraw();
+        PrepareSkinnedDraw(draw);
         Part(2);
         // Every bike's wheels (lobby_wheels.h): this rigid 3D draw, by its mesh and where it is.
         {
@@ -8050,7 +8480,11 @@ bool EndShaderFrame()
             g_camera.previews, g_camera.otherRotations);
     TraceFrame(modCamera);
     g_ground = GroundStats{};
-    replay::EndFrame(camera::ContentTime(), modCamera);
+    // (The replay cameras look for replays with the first person mod off too: "no camera" there would
+    // stop the detection every frame, and a replay was never found.)
+    const Config& endCfg = GetConfig();
+    replay::EndFrame(camera::ContentTime(),
+                     captured && (endCfg.enabled || endCfg.replayCameras || endCfg.replayThirdLock));
     camera::FrameTick();
     // The game has no look keys: the controller (the binds on the KEYBINDS tab, the d-pad unless
     // changed) turns the head for the next frame. Polled while the menu is open too, for binding.

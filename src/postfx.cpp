@@ -8472,7 +8472,7 @@ void GamerTagsNow(int w, int h, bool stateSaved, GLint depthFunc = 0)
     TilledFrame();  // (here too: once a frame, shaders or not)
     // (The riders drawn are wanted with the tags off too, while the standings are: where a saved replay is,
     // replayfeed.h.)
-    const bool board = cfg.standings || cfg.lapTimer;
+    const bool board = cfg.standings || cfg.lapTimer || cfg.replayCameras;  // (the replay cameras: who's watching)
     if (!cfg.gamerTags && !board) {
         gamertags::Frame(0.0, false, nullptr, nullptr, 0, -1);
         return;

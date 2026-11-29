@@ -77,6 +77,14 @@ constexpr double kMountJump      = 2.0;     // m in one frame: a seek or another
 constexpr double kMaxStepDeg     = 20.0;    // a bigger turn in one frame isn't carried forward either
 constexpr double kMaxSmoothing   = 0.25;    // s: the rotation's time constant at full stabilisation
 constexpr int    kHeadlessFrames = 30;      // frames without the head before the game's view returns
+// Watching in the game's first person view (a replay or a race you're not in, the game's camera in a
+// rider's head): the camera at a rider's eyes (as the torso gives them) to within this many of its
+// skeleton's half-spans for kFirstEnter seconds; it's over once no rider's eyes are within kFirstLeave
+// for kFirstGone seconds (the game's camera switched to 3rd person, or the replay over).
+constexpr double kFirstNear      = 1.0;
+constexpr double kFirstLeave     = 2.0;
+constexpr double kFirstEnter     = 0.15;
+constexpr double kFirstGone      = 0.25;
 
 constexpr int kMaxRiders = 64;
 constexpr int kMaxBones  = 256;
@@ -122,6 +130,7 @@ struct Head {
     Vec3   shoulders;       // between the shoulder joints
     Vec3   across;          // from the left shoulder to the right, unit
     double reach = 0;       // how far from the shoulders the head model may be
+    double span = 0;        // the skeleton's half-span (its outermost arm bone)
     bool   model = false;   // the head model was found
     Vec3   modelPos;        // its origin, world space
     Quat   modelRot;        // its axes: x right, y up, z back (the face looks down -Z)
@@ -150,6 +159,17 @@ struct Helmet {
 };
 
 Detection    g_detect;
+// The game's first person view while watching (kFirstNear): the GoPro mounts' (and the eyes') - the
+// replay detection above is the game's 3rd person replay camera, for the 3rd person lock.
+struct FirstWatch {
+    bool   active   = false;
+    double nearTime = 0;   // the camera at a rider's eyes this long (to start)
+    double goneTime = 0;   // and at none this long (to stop)
+    double lastTime = -1;
+    Vec3   centre;         // the rider whose eyes it's at, this frame
+};
+FirstWatch   g_first;
+bool         g_watching = false;  // a saved replay or a race you're not in (SetWatching)
 Detection    g_lookDetect;  // the same, for LooksLikeReplay() (the first person mod off)
 ReplayCamera g_camera;
 Chase        g_chase;
@@ -161,8 +181,23 @@ Head         g_heads[kMaxRiders];   // each skinned draw's head this frame
 int          g_headCount = 0;
 int          g_pendingHead = -1;    // the head whose body was just drawn: the next model may be its head
 
-constexpr int kHelmetCamera = 2;  // Config::replayCamera
-constexpr int kChestMount   = 3;  // Config::helmetMount
+constexpr int kHelmetCamera = 2;  // a helmet or chest mount
+// The camera to show: 0 the game's (the replay cameras off), 1 3rd person (locked behind the rider),
+// 2 helmet (Config::replayMount). Each in its own view of the game's: the 3rd person lock in its
+// 3rd person replay camera, the GoPro mounts in its first person view (watching: FirstWatch).
+int Chosen()
+{
+    const Config& cfg = GetConfig();
+    if (g_first.active)
+        return cfg.replayCameras ? kHelmetCamera : 0;
+    return cfg.replayThirdLock ? 1 : 0;
+}
+// Riders' heads looked for, to tell the game's first person view while watching (and to film from):
+// with a GoPro mount chosen.
+bool FirstCandidate() { return !g_detect.active && g_watching && GetConfig().replayCameras; }
+bool OnHead(int camera) { return camera == kHelmetCamera; }
+constexpr int kChestMount   = 3;  // Config::replayMount
+bool SideMount(int mount) { return mount == 1 || mount == 2; }
 
 Vec3 WorldUp()
 {
@@ -244,6 +279,61 @@ void Stop(const char* why)
     g_mode = Mode::Off;
 }
 
+void StopFirst(const char* why)
+{
+    if (g_first.active)
+        Log("replay: first person view over (%s)", why);
+    g_first = FirstWatch{};
+    g_mode = Mode::Off;
+}
+
+// Once a frame (the heads drawn): whether the game's camera sits at a rider's eyes while watching -
+// and whose. Returns that rider's head, or -1.
+int UpdateFirst(double contentTime)
+{
+    FirstWatch& f = g_first;
+    const double dt = f.lastTime >= 0 ? Clamp(contentTime - f.lastTime, 0.0, 0.1) : 0.0;
+    f.lastTime = contentTime;
+    if (!FirstCandidate()) {
+        if (f.active)
+            StopFirst(g_detect.active ? "the game's 3rd person replay camera" : "not watching");
+        else
+            f.nearTime = 0;
+        return -1;
+    }
+    int best = -1;
+    double bestShare = 1e9;  // the eyes' distance from the camera, in half-spans
+    for (int i = 0; i < g_headCount; ++i) {
+        const Head& head = g_heads[i];
+        if (head.span <= 1e-3)
+            continue;
+        const double share = Length(head.eye - g_camera.pos) / head.span;
+        if (share < bestShare) {
+            bestShare = share;
+            best = i;
+        }
+    }
+    if (!f.active) {
+        f.nearTime = best >= 0 && bestShare < kFirstNear ? f.nearTime + dt : 0.0;
+        if (f.nearTime < kFirstEnter)
+            return -1;
+        f.active = true;
+        f.goneTime = 0;
+        g_helmet = Helmet{};
+        static const char* const kMounts[] = { "the helmet's top", "the helmet's left", "the helmet's right", "the chest" };
+        Log("replay: watching in the game's first person view (eyes %.2f half-spans from its camera), filming from %s",
+            bestShare, kMounts[Clamp(GetConfig().replayMount, 0, 3)]);
+    }
+    if (best < 0 || bestShare > kFirstLeave) {
+        if ((f.goneTime += dt) >= kFirstGone)
+            StopFirst("the camera left the rider's head");
+        return -1;
+    }
+    f.goneTime = 0;
+    f.centre = g_heads[best].centre;
+    return best;
+}
+
 // Which skinned mesh is the rider the replay camera follows: the one nearest where it was last
 // frame, or else nearest the point the camera looks at. Returns the rider's offset from the
 // camera, in the camera's axes.
@@ -287,7 +377,7 @@ void PrepareHelmet(Vec3 followed, double dt)
         }
     }
     g_headCount = 0;
-    if (cfg.replayCamera != kHelmetCamera) {
+    if (!OnHead(Chosen())) {
         h = Helmet{};
         return;
     }
@@ -309,7 +399,7 @@ void PrepareHelmet(Vec3 followed, double dt)
     h.lastCentre = head.centre;
     // The chest mount rides on the torso (it turns with the body, not the head), placed from the
     // middle of the shoulders; the others on the head model.
-    const bool chest = cfg.helmetMount == kChestMount;
+    const bool chest = cfg.replayMount == kChestMount;
     const bool onModel = head.model && !chest;
     Quat axes = head.rot;
     Vec3 eye = chest && head.haveShoulders ? head.shoulders : head.eye;
@@ -337,9 +427,9 @@ void PrepareHelmet(Vec3 followed, double dt)
 
     // The mount, on the head's (chest mount: the torso's) axes: above, forward and (side mounts)
     // out to the side of the eyes (chest mount: the middle of the shoulders), angled down by the tilt.
-    const bool side = cfg.helmetMount == 1 || cfg.helmetMount == 2;
+    const bool side = SideMount(cfg.replayMount);
     const Vec3 local = chest ? Vec3{ 0, cfg.chestHeight, -cfg.chestForward }
-                     : side  ? Vec3{ cfg.helmetMount == 1 ? -cfg.sideOut : cfg.sideOut, cfg.sideHeight, -cfg.sideForward }
+                     : side  ? Vec3{ cfg.replayMount == 1 ? -cfg.sideOut : cfg.sideOut, cfg.sideHeight, -cfg.sideForward }
                              : Vec3{ 0, cfg.helmetHeight, -cfg.helmetForward };
     const Vec3 up = Rotate(axes, { 0, 1, 0 }), back = Rotate(axes, { 0, 0, 1 });
     const Vec3 mount = eye + Rotate(axes, local);
@@ -378,7 +468,7 @@ void PrepareHelmet(Vec3 followed, double dt)
 
 void ObserveSkeleton(const float* centres, const float* positions, const float* rotations, bool transposed, int bones)
 {
-    if (!g_detect.active || GetConfig().replayCamera != kHelmetCamera || !centres || !positions || !rotations ||
+    if (!FirstCandidate() || !centres || !positions || !rotations ||
         bones <= 0 || bones > kMaxBones || g_headCount >= kMaxRiders)
         return;
     // The torso: the highest bone on the midline (the arms and legs are out to the sides).
@@ -435,6 +525,7 @@ void ObserveSkeleton(const float* centres, const float* positions, const float* 
     Head& head = g_heads[g_headCount++];
     head = Head{};
     head.centre = centre;
+    head.span = halfSpan;
     head.eye = Position(torso) + up * (kEyeUp * halfSpan) - back * (kEyeForward * halfSpan);
     head.rot = QuatFromBasis(side, up, back);
     if (left >= 0 && right >= 0 && Length(Position(right) - Position(left)) > 1e-3) {
@@ -449,7 +540,7 @@ bool ObserveModelview(const float* m, float out[16])
 {
     const int pending = g_pendingHead;
     g_pendingHead = -1;
-    if (!g_detect.active || !m || pending < 0 || pending >= g_headCount)
+    if (!FirstCandidate() || !m || pending < 0 || pending >= g_headCount)
         return false;
     Head& head = g_heads[pending];
     if (head.model || !head.haveShoulders)
@@ -525,19 +616,20 @@ Mode Update(const double view[16], double contentTime, double correction[16], do
         Stop(over);
     g_camera = { QuatFromBasis(right, up, back), pos, right, up, back };
 
-    const int camera = GetConfig().replayCamera;
     if (!d.active && d.signatureTime >= kEnterSeconds) {
+        if (g_first.active)
+            StopFirst("the game's 3rd person replay camera");
         d.active = true;
         g_chase = Chase{};
         g_helmet = Helmet{};
-        static const char* const kNames[] = { "game's replay", "3rd person", "helmet" };
-        Log("replay: detected, showing the %s camera", kNames[Clamp(camera, 0, 2)]);
+        Log("replay: detected, showing the %s camera", Chosen() == 1 ? "3rd person (locked)" : "game's replay");
     }
-    if (!d.active)
+    const int camera = Chosen();
+    if (!d.active && !g_first.active)
         return g_mode = Mode::Off;
 
     // The helmet camera cuts straight in once the rider's head has been found.
-    if (camera == kHelmetCamera && g_helmet.have) {
+    if (OnHead(camera) && g_helmet.have) {
         Helmet& h = g_helmet;
         const Vec3 eye = pos + ToWorld(h.eyeOffset);
         if (!ViewCorrection(view, h.rot, eye, correction, rotationOnly, h.view))
@@ -563,9 +655,26 @@ void EndFrame(double contentTime, bool captured)
 {
     if (!captured) {
         Stop("no camera");
+        StopFirst("no camera");
         g_detect.haveLast = false;
     }
     g_pendingHead = -1;
+    Chase& c = g_chase;
+    const double dt = c.lastTime >= 0 ? Clamp(contentTime - c.lastTime, 0.0, 0.1) : 0.0;
+    c.lastTime = contentTime;
+    // The game's first person view while watching: the mounts film from the rider whose eyes it's at.
+    const int first = captured ? UpdateFirst(contentTime) : -1;
+    if (g_first.active) {
+        g_riderCount = 0;
+        c = Chase{};
+        c.lastTime = contentTime;
+        if (first >= 0)
+            PrepareHelmet(g_first.centre, dt);
+        else
+            PrepareHelmet(Vec3{ 1e9, 1e9, 1e9 }, dt);  // (nobody's: the last view held a moment)
+        g_headCount = 0;
+        return;
+    }
     if (!g_detect.active) {
         g_riderCount = 0;
         g_headCount = 0;
@@ -573,10 +682,7 @@ void EndFrame(double contentTime, bool captured)
     }
 
     const Config& cfg = GetConfig();
-    Chase& c = g_chase;
     const Vec3 worldUp = WorldUp();
-    const double dt = c.lastTime >= 0 ? Clamp(contentTime - c.lastTime, 0.0, 0.1) : 0.0;
-    c.lastTime = contentTime;
 
     // ---- Where the rider is, relative to the replay camera -------------------------------
     const Vec3 measured = MeasureOffset();
@@ -624,7 +730,7 @@ void EndFrame(double contentTime, bool captured)
 
     // ---- Ease in, and the next frame's view ------------------------------------------------
     // Until the rider has moved (a replay starting at the gate) the game's view stays.
-    c.ease = (cfg.replayCamera == 1 && c.haveHeading) ? std::fmin(1.0, c.ease + dt / kEaseSeconds) : 0.0;
+    c.ease = (Chosen() == 1 && c.haveHeading) ? std::fmin(1.0, c.ease + dt / kEaseSeconds) : 0.0;
     if (c.haveHeading) {
         // Behind and above the rider, tilted with part of the slope being ridden: downhill the
         // ground behind is higher, so the camera rises with it (and pitches down to match).
@@ -640,6 +746,12 @@ void EndFrame(double contentTime, bool captured)
 }
 
 Mode Current() { return g_mode; }
+
+void SetWatching(bool watching) { g_watching = watching; }
+
+bool FilmingWatchedRider() { return g_first.active && g_mode == Mode::Helmet; }
+
+bool Collecting() { return g_detect.active || FirstCandidate(); }
 
 bool LooksLikeReplay(const double view[16], double contentTime)
 {
@@ -678,15 +790,16 @@ bool PreviewRotation(const double view[16], double out[16])
 
 const char* StatusText()
 {
-    if (!g_detect.active)
-        return "NOT IN A REPLAY";
-    switch (GetConfig().replayCamera) {
+    if (!g_detect.active && !g_first.active)
+        return g_watching ? "WATCHING - THE GAME'S CAMERA" : "NOT IN A REPLAY";
+    switch (Chosen()) {
     case 1:
         return g_chase.haveHeading ? "REPLAY - 3RD PERSON CAMERA" : "REPLAY - WAITING FOR THE RIDER TO MOVE";
     case kHelmetCamera:
-        return g_helmet.have ? "REPLAY - HELMET CAMERA" : "REPLAY - LOOKING FOR THE RIDER'S HEAD";
+        return g_helmet.have ? (GetConfig().replayMount == kChestMount ? "REPLAY - FIRST PERSON (CHEST)" : "REPLAY - FIRST PERSON (HELMET)")
+                             : "REPLAY - LOOKING FOR THE RIDER'S HEAD";
     default:
-        return "REPLAY - GAME CAMERA";
+        return g_first.active ? "REPLAY - THE GAME'S FIRST PERSON VIEW" : "REPLAY - GAME CAMERA";
     }
 }
 
