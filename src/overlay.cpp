@@ -5680,6 +5680,18 @@ uint32_t MakerColour(int maker)
     return maker >= 0 && maker < static_cast<int>(sizeof kColours / sizeof kColours[0]) ? kColours[maker] : kColours[0];
 }
 
+// A rider's bike maker's arrow beside its number's tag (x: the tag's right edge plus the gap; top, height:
+// the tag's own, as drawn): pointing right, its point on the tag's exact middle and 60% of its height - the
+// user: centred on the box (taller, nearly the box's height and off the box's middle by the rounding, it
+// read as lined up with the box's top).
+void MakerArrow(float x, float top, float height, uint32_t colour)
+{
+    const float middle = top + height * 0.5f, half = std::round(height * 0.3f), across = std::round(height * 0.38f);
+    const float uv = 4.0f / kAtlasSize;  // (the atlas's solid block)
+    const Vertex a{ x, middle - half, uv, uv, colour }, b{ x + across, middle, uv, uv, colour }, c{ x, middle + half, uv, uv, colour };
+    g_batch.insert(g_batch.end(), { a, b, c });
+}
+
 void StandingsFrame(HWND window, double now)
 {
     static double hiddenSince = -1.0;
@@ -5854,20 +5866,15 @@ void StandingsFrame(HWND window, double now)
                 Rect(px, ry + U(1), pw, rowH - U(2), Rgba(255, 200, 40, 0.55f));
             // The number on a light tag, then its bike maker's arrow.
             const float tagX = px + U(30), tagW = U(34), tagH = U(18);
-            Rect(tagX, std::round(mid - tagH * 0.5f), tagW, tagH, Rgba(236, 236, 240, 0.95f));
+            const float tagY = std::round(mid - tagH * 0.5f);
+            Rect(tagX, tagY, tagW, tagH, Rgba(236, 236, 240, 0.95f));
             const char* number = r.number.empty() ? "-" : r.number.c_str();
             {
                 const float k = g_fonts[kFontSection].lineHeight > 0 ? numPx / g_fonts[kFontSection].lineHeight : 1.0f;
                 TextSlanted(kFontSection, std::round(tagX + (tagW - Width(kFontSection, number, numPx)) * 0.5f), std::round(mid - numPx * 0.5f), number,
                             Rgba(24, 24, 30, 1.0f), k, 0.15f);
             }
-            {
-                const uint32_t c = MakerColour(r.maker);
-                const float ax = tagX + tagW + U(3), ah = U(7), aw = U(7);
-                const float uv = 4.0f / kAtlasSize;
-                const Vertex a{ ax, mid - ah, uv, uv, c }, b{ ax + aw, mid, uv, uv, c }, cc{ ax, mid + ah, uv, uv, c };
-                g_batch.insert(g_batch.end(), { a, b, cc });
-            }
+            MakerArrow(tagX + tagW + U(3), tagY, tagH, MakerColour(r.maker));
             char gap[24] = "";
             if (i > 0 && r.lapsDown > 0)
                 snprintf(gap, sizeof gap, "-%d LAP%s", r.lapsDown, r.lapsDown > 1 ? "S" : "");
@@ -5944,13 +5951,7 @@ void StandingsFrame(HWND window, double now)
             const float tagY = std::round(mid - tagH * 0.5f);
             RoundedRect(tagX, tagY, tagW, tagH, U(2), white);
             RoundedRect(tagX + edge, tagY + edge, tagW - 2 * edge, tagH - 2 * edge, std::fmax(0.0f, U(2) - edge), red);
-            {
-                const uint32_t c = MakerColour(r.maker);
-                const float ax = tagX + tagW + U(2), ah = U(7), aw = U(6);
-                const float uv = 4.0f / kAtlasSize;  // (the atlas's solid block)
-                const Vertex a{ ax, mid - ah, uv, uv, c }, b{ ax + aw, mid, uv, uv, c }, cc{ ax, mid + ah, uv, uv, c };
-                g_batch.insert(g_batch.end(), { a, b, cc });
-            }
+            MakerArrow(tagX + tagW + U(2), tagY, tagH, MakerColour(r.maker));
             const char* number = r.number.empty() ? "-" : r.number.c_str();
             Draw(kFontBoard, std::round(tagX + (tagW - Wide(kFontBoard, number, numPx)) * 0.5f), std::round(mid - numPx * 0.5f), number, white, numPx);
             char gap[24] = "";
@@ -6005,7 +6006,7 @@ void StandingsFrame(HWND window, double now)
     Draw(kFontBoard, px + U(12), stripText, "BEHIND LEADER", white, smallPx);
     Draw(kFontBoard, px + pw - U(12) - Wide(kFontBoard, "SEC", smallPx), stripText, "SEC", white, smallPx);
     // The rows.
-    const float rowH = U(23), textPx = U(18), numPx = U(15);
+    const float rowH = U(23), textPx = U(18), numPx = U(19);  // (the number bigger: the user)
     float y = stripY + stripH;
     if (!have) {
         Rect(px, y, pw, rowH, rowA);
@@ -6030,16 +6031,12 @@ void StandingsFrame(HWND window, double now)
             Rect(px, ry, U(3), rowH, green);
         }
         const float mid = ry + rowH * 0.5f;
-        // The number on a blue tag, then an arrow in its bike maker's colour.
-        const float tagX = px + U(36), tagW = U(30), tagH = U(17);
-        RoundedRect(tagX, std::round(mid - tagH * 0.5f), tagW, tagH, U(2), blue);
-        {
-            const uint32_t c = MakerColour(r.maker);
-            const float ax = tagX + tagW + U(2), ah = U(7), aw = U(6);
-            const float uv = 4.0f / kAtlasSize;  // (the atlas's solid block)
-            const Vertex a{ ax, mid - ah, uv, uv, c }, b{ ax + aw, mid, uv, uv, c }, cc{ ax, mid + ah, uv, uv, c };
-            g_batch.insert(g_batch.end(), { a, b, cc });
-        }
+        // The number (white) on a grey tag, then an arrow in its bike maker's colour. (Was blue: the user
+        // wanted dark/medium grey.)
+        const float tagX = px + U(36), tagW = U(36), tagH = U(20);  // (bigger, for the bigger number)
+        const float tagY = std::round(mid - tagH * 0.5f);
+        RoundedRect(tagX, tagY, tagW, tagH, U(2), Rgba(78, 80, 88, 1.0f));
+        MakerArrow(tagX + tagW + U(2), tagY, tagH, MakerColour(r.maker));
         const char* number = r.number.empty() ? "-" : r.number.c_str();
         Draw(kFontBoard, std::round(tagX + (tagW - Wide(kFontBoard, number, numPx)) * 0.5f), std::round(mid - numPx * 0.5f), number, white, numPx);
         // The gap (right), then the name in what's left.
