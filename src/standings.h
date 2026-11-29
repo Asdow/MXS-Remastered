@@ -47,7 +47,7 @@ void SetCourse(unsigned id, const std::vector<double>& gates, const std::vector<
 
 struct Row {
     std::string number, name;
-    double      gap = 0;       // seconds behind the leader at this rider's last checkpoint (the leader: 0)
+    double      gap = 0;       // seconds behind the leader at this rider's last checkpoint (the leader: 0; -1 not known yet)
     int         lapsDown = 0;  // laps behind the leader (shown instead of the gap)
     bool        you = false;
     int         slot = -1;     // which rider (its place in the recording's list): the same rider from board to board

@@ -9,6 +9,11 @@
 //   is told (the lap timer had guessed wrong: a stadium's tracks share a start gate) the race is counted
 //   over from its start, not from then (counted from then, everyone's laps were lost: one or two names
 //   showed, in the wrong order).
+//   Joined (or watching) a race already going: the recording starts mid-race, nobody crosses the first
+//   lap's gates out of the start (a supercross first lap takes its own way), and nobody was counted. A
+//   rider not counted from the start is taken up where it is - two of a later lap's checkpoints crossed in
+//   order (one alone can be a lane beside it) - and how many laps it had done by then is worked out once a
+//   lap's time is known: from the race's clock, less the first lap and the way round this lap so far.
 #include "standings.h"
 
 #include <algorithm>
@@ -31,7 +36,19 @@ struct Rider {
     float               x = 0, z = 0;
     double              t = 0;
     double              keptAt = -1e9;  // (the last state kept, for a recount)
-    std::vector<double> times;          // when each checkpoint in the race's order was passed (times.size(): progress)
+    std::vector<double> times;          // when each checkpoint from base on was passed
+    size_t              base = 0;       // the race's place of times[0] (progress: base + times.size())
+    // Taken up mid-race (not counted from the start): its first checkpoint's place in a later lap (0..l-1)
+    // and how many laps before that (worked out once a lap's time is known; till then 0, and laps unsure).
+    bool                mid = false;
+    size_t              midAt = 0;
+    int                 midLaps = -1;   // -1 not worked out yet (kept once it is)
+    int                 givenLaps = -1; // the count shown till then (-1 none)
+    bool                givenOwn = false;  // (from its own pace, not the field's)
+    long long           pending = -1;   // a checkpoint crossed, to be taken up at if the next one follows
+    double              firstSeen = -1; // the race's clock at its first state (later than the start: mid-race)
+    double              pendingAt = 0;
+    size_t Progress() const { return base + times.size(); }
 };
 
 constexpr size_t kMaxKept = 600000;  // states kept (~14 MB at most: 20 riders for 50 minutes)
@@ -54,6 +71,7 @@ struct Data {
     std::atomic<bool>        haveBoard{ false };
     unsigned                 version = 1;
     bool                     recount = false;  // another track told: counted over (on the recording's thread)
+    double                   firstLength = 0, lapLength = 0;  // gate to gate, the first lap's way and a later lap's
 };
 // (Never freed: the recording's thread may still be going as the game closes.)
 Data& D()
@@ -94,6 +112,8 @@ void Step(Data& d, Rider& r, float x, float z, double t)
 {
     if (!r.have) {
         r.have = true;
+        if (r.firstSeen < 0)
+            r.firstSeen = t;
         r.x = x;
         r.z = z;
         r.t = t;
@@ -103,8 +123,12 @@ void Step(Data& d, Rider& r, float x, float z, double t)
     // (A jump - a reset after a crash, a respawn - crosses nothing on the way: 40 units, and 100 a second.)
     const bool jump = dx * dx + dz * dz > (40.0 + 100.0 * std::max(dt, 0.0)) * (40.0 + 100.0 * std::max(dt, 0.0));
     if (!jump && !d.gates.empty()) {
-        for (int k = 0; k < 3; ++k) {
-            const int g = GateAt(d, r.times.size() + static_cast<size_t>(k));
+        bool counted = false;
+        // (Seen first well into the race, it isn't counted from the start: the start's checkpoints can be
+        // on a later lap's way too.)
+        const bool fromStart = !r.times.empty() || r.firstSeen < 20.0;
+        for (int k = 0; fromStart && k < 3; ++k) {
+            const int g = GateAt(d, r.Progress() + static_cast<size_t>(k));
             if (g < 0 || static_cast<size_t>(g) >= d.gates.size())
                 break;
             const double s = Crossing(r.x, r.z, x, z, d.gates[static_cast<size_t>(g)]);
@@ -113,7 +137,40 @@ void Step(Data& d, Rider& r, float x, float z, double t)
             const double at = r.t + s * dt;
             for (int j = 0; j <= k; ++j)
                 r.times.push_back(at);
+            counted = true;
             break;
+        }
+        // Not counted yet and not at the start's checkpoints: taken up mid-race, at a later lap's
+        // checkpoint crossed with the next one (or one after it) crossed next.
+        const size_t f = d.first.size(), l = d.lap.size();
+        if (!counted && r.times.empty() && l > 0) {
+            for (size_t j = 0; j < l; ++j) {
+                const int g = d.lap[j];
+                if (g < 0 || static_cast<size_t>(g) >= d.gates.size())
+                    continue;
+                const double s = Crossing(r.x, r.z, x, z, d.gates[static_cast<size_t>(g)]);
+                if (s < 0)
+                    continue;
+                const double at = r.t + s * dt;
+                const size_t place = f + j;
+                // (The one pending followed by this one: 1 to 3 places on, round the lap.)
+                const size_t was = r.pending >= 0 ? static_cast<size_t>(r.pending) - f : 0;
+                const size_t ahead = r.pending >= 0 ? (j + l - was) % l : 0;
+                if (r.pending >= 0 && ahead >= 1 && ahead <= 3) {
+                    r.mid = true;
+                    r.midAt = was;
+                    r.midLaps = -1;
+                    r.base = static_cast<size_t>(r.pending);
+                    r.times.push_back(r.pendingAt);
+                    for (size_t k = 0; k < ahead; ++k)
+                        r.times.push_back(at);
+                    r.pending = -1;
+                } else {
+                    r.pending = static_cast<long long>(place);
+                    r.pendingAt = at;
+                }
+                break;
+            }
         }
     }
     r.x = x;
@@ -121,11 +178,91 @@ void Step(Data& d, Rider& r, float x, float z, double t)
     r.t = t;
 }
 
+// A lap's time (the middle of the riders' last whole laps; 0 none yet) and the first lap's (the quickest
+// counted from the start, else from a lap's time by the two ways' lengths), for those taken up mid-race.
+void LapTimes(const Data& d, double& lap, double& firstLap)
+{
+    const size_t f = d.first.size(), l = d.lap.size();
+    lap = firstLap = 0;
+    if (l == 0)
+        return;
+    std::vector<double> laps;
+    double quickest = 0;
+    for (const Rider& r : d.riders) {
+        if (r.times.size() > l)
+            laps.push_back(r.times.back() - r.times[r.times.size() - 1 - l]);
+        if (!r.mid && r.base == 0 && r.times.size() >= f && f > 0 && (quickest <= 0 || r.times[f - 1] < quickest))
+            quickest = r.times[f - 1];
+    }
+    if (laps.size() < 2)
+        return;
+    std::sort(laps.begin(), laps.end());
+    lap = laps[laps.size() / 2];
+    firstLap = quickest > 0 ? quickest : (d.lapLength > 0 ? lap * d.firstLength / d.lapLength : lap);
+}
+
 void MakeBoard(Data& d)
 {
+    const size_t f = d.first.size(), l = d.lap.size();
+    // Those taken up mid-race: how many laps they'd done. Crossing a later lap's place j for the (k+1)th
+    // time after the first lap: at about first lap + k laps + the way to j - at its own pace: its quickest
+    // lap since (a crash only ever makes a lap slower: one lap with a crash in it took a lap off a fast
+    // rider); till it has done one, the field's (the middle lap time). Kept once it has done three; till
+    // then a count once given only changes when the reckoning is well past it (riders joined early in a
+    // race all sit within a lap, near halfway between two counts: they flipped from second to lapped).
+    // (Rounded: a lap's time off by a few seconds keeps the same count.)
+    bool unsure = false;
+    {
+        double lapTime = 0, firstLap = 0;
+        bool looked = false;
+        for (Rider& r : d.riders) {
+            if (!r.mid || r.midLaps >= 0)
+                continue;
+            const bool own = r.times.size() > l;
+            double pace = 0.0;
+            size_t ownLaps = 0;
+            if (own) {
+                for (size_t i = r.times.size() - 1; i >= l; i -= l, ++ownLaps) {
+                    const double lapTook = r.times[i] - r.times[i - l];
+                    if (pace <= 0 || lapTook < pace)
+                        pace = lapTook;
+                }
+            } else {
+                if (!looked) {
+                    looked = true;
+                    LapTimes(d, lapTime, firstLap);
+                }
+                pace = lapTime;
+            }
+            if (ownLaps < 3)
+                unsure = true;
+            if (pace <= 0) {
+                if (r.givenLaps < 0)
+                    r.base = f + r.midAt;
+                continue;
+            }
+            // (Its first lap: as long, against its lap, as the first lap's way against a lap's.)
+            const double first = d.lapLength > 0 ? pace * d.firstLength / d.lapLength : pace;
+            const double into = pace * static_cast<double>(r.midAt + 1) / static_cast<double>(l);
+            const double reckoned = (r.times.front() - first - into) / pace;
+            // (A count from the field's pace gives way at once to one from its own.)
+            if (r.givenLaps < 0 || (own && !r.givenOwn) || std::fabs(reckoned - r.givenLaps) > 0.8) {
+                r.givenLaps = std::max(0, static_cast<int>(std::lround(reckoned)));
+                r.givenOwn = own;
+            }
+            r.base = f + static_cast<size_t>(r.givenLaps) * l + r.midAt;
+            if (ownLaps >= 3)
+                r.midLaps = r.givenLaps;
+        }
+    }
+    // (A rider gone - left the server: nothing of it recorded for 10 s while others go on - leaves the board.)
+    double newest = -1e9;
+    for (const Rider& r : d.riders)
+        if (r.have)
+            newest = std::max(newest, r.t);
     std::vector<int> order;
     for (size_t i = 0; i < d.riders.size(); ++i)
-        if (!d.riders[i].times.empty())
+        if (!d.riders[i].times.empty() && d.riders[i].t > newest - 10.0)
             order.push_back(static_cast<int>(i));
     Board b;
     b.laps = d.laps;
@@ -134,18 +271,19 @@ void MakeBoard(Data& d)
         std::sort(order.begin(), order.end(), [&](int a, int c) {
             const Rider& ra = d.riders[static_cast<size_t>(a)];
             const Rider& rc = d.riders[static_cast<size_t>(c)];
-            if (ra.times.size() != rc.times.size())
-                return ra.times.size() > rc.times.size();
+            if (ra.Progress() != rc.Progress())
+                return ra.Progress() > rc.Progress();
             return ra.times.back() < rc.times.back();
         });
         for (size_t k = 0; k < order.size(); ++k)
             d.places[static_cast<size_t>(order[k])] = static_cast<int>(k) + 1;
         const Rider& leader = d.riders[static_cast<size_t>(order[0])];
-        const size_t f = d.first.size(), l = d.lap.size();
-        const size_t lp = leader.times.size();
+        const size_t lp = leader.Progress();
         b.lap = lp < f || l == 0 ? 1 : 2 + static_cast<int>((lp - f) / l);
         if (b.laps > 0)
             b.lap = std::min(b.lap, b.laps);
+        if (unsure)
+            b.lap = 0;  // (taken up mid-race, laps not worked out yet: the board says RACE)
         for (size_t k = 0; k < order.size() && k < 10; ++k) {
             const int slot = order[k];
             const Rider& r = d.riders[static_cast<size_t>(slot)];
@@ -155,8 +293,21 @@ void MakeBoard(Data& d)
             row.you = slot == d.own;
             row.slot = slot;
             row.maker = static_cast<size_t>(slot) < d.makers.size() ? d.makers[static_cast<size_t>(slot)] : 0;
-            const size_t p = r.times.size();
-            row.gap = std::max(0.0, r.times[p - 1] - leader.times[p - 1]);
+            // The gap at its last checkpoint: when the leader passed it (in the leader's own count; else,
+            // the leader taken up later, a lap after less a lap's time; else not known: -1).
+            const size_t p = r.Progress();
+            const size_t at = p - 1;
+            row.gap = -1;
+            if (at >= leader.base && at - leader.base < leader.times.size()) {
+                row.gap = std::max(0.0, r.times.back() - leader.times[at - leader.base]);
+            } else if (l > 0 && at + l >= leader.base && at + l - leader.base < leader.times.size()) {
+                double lapTime = 0, firstLap = 0;
+                LapTimes(d, lapTime, firstLap);
+                if (lapTime > 0)
+                    row.gap = std::max(0.0, r.times.back() - (leader.times[at + l - leader.base] - lapTime));
+            }
+            if (slot == order[0])
+                row.gap = 0;
             if (l > 0 && lp >= p + l)
                 row.lapsDown = static_cast<int>((lp - p) / l);
             b.rows.push_back(row);
@@ -171,8 +322,9 @@ void Recount(Data& d)
 {
     d.recount = false;
     for (Rider& r : d.riders) {
-        r.have = false;
-        r.times.clear();
+        const double keptAt = r.keptAt;
+        r = Rider{};
+        r.keptAt = keptAt;
     }
     for (const Sample& s : d.kept)
         if (s.slot >= 0 && static_cast<size_t>(s.slot) < d.riders.size())
@@ -404,6 +556,18 @@ void SetCourse(unsigned id, const std::vector<double>& gates, const std::vector<
     d.lap = normal;
     if (!d.lap.empty() && !d.first.empty() && d.lap.front() == d.first.back())
         d.lap.erase(d.lap.begin());
+    const auto Apart = [&](int a, int b) {
+        if (a < 0 || b < 0 || static_cast<size_t>(a) >= d.gates.size() || static_cast<size_t>(b) >= d.gates.size())
+            return 0.0;
+        const Gate& ga = d.gates[static_cast<size_t>(a)];
+        const Gate& gb = d.gates[static_cast<size_t>(b)];
+        return std::sqrt((ga.cx - gb.cx) * (ga.cx - gb.cx) + (ga.cz - gb.cz) * (ga.cz - gb.cz));
+    };
+    d.firstLength = d.lapLength = 0;
+    for (size_t i = 0; i + 1 < d.first.size(); ++i)
+        d.firstLength += Apart(d.first[i], d.first[i + 1]);
+    for (size_t i = 0; i < d.lap.size(); ++i)
+        d.lapLength += Apart(d.lap[i], d.lap[(i + 1) % d.lap.size()]);
     // Counted over from the race's start - what was kept (kept on: another track told later counts it
     // all over again), then on as it comes - on the recording's thread, with its next states (Feed): a
     // long race is a lot of states, not for the game's thread.

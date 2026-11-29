@@ -1379,6 +1379,37 @@ vec3 Rain(vec3 c, vec3 p, vec3 nView, vec3 wp, vec3 n, vec3 dir, float z, float 
     refl = mix(env, mirror, water);
     return c;
 }
+// What's seen through (a tree, dust over the ground; a far hill over the sky): its own look, lit by the
+// time of day as the ground is, hazed as far off as it is: where its draw was repeated into a depth of
+// ours (SeeThroughDepth), its own distance - the whole tree alike. Where not (a draw that couldn't be
+// repeated): over the sky, half the haze or fog a far hill gets; over the ground, as far as what's behind
+// it, the most it can be. (That alone outlined the fence and the ground's far edge behind a tree through
+// its leaves, in rain and snow: its top hazed as the far hill behind, its foot as the near ground.)
+vec3 SeeThroughLook(vec3 c, vec3 p, vec3 dir, bool overSky)
+{
+    float zBehind = -p.z;
+    float zOwn = -1.0;
+    if (u_ownDepthOn > 0.5) {
+        float od = textureLod(u_ownDepth, v_uv, 0.0).r;
+        if (od < 1.0)
+            zOwn = -ViewPos(v_uv, od).z;
+    }
+    bool known = zOwn > 0.0;
+    float zIt = known ? (overSky ? zOwn : min(zOwn, zBehind)) : zBehind;
+    bool guessed = overSky && !known;
+    if (u_tod > 0.5) {
+        c *= u_tint * u_exposure;
+        c = mix(c, vec3(Luma(c)), u_desaturate);
+        c = mix(c, HazeColour(dir), guessed ? 0.45 * u_haze : (1.0 - exp(-zIt / (450.0 * u_metre))) * 0.8 * u_haze);
+    }
+    if (u_overcast > 0.0) {
+        c = mix(c, vec3(Luma(c)) * vec3(0.96, 0.99, 1.04), 0.25 * u_overcast);
+        c *= 1.0 - 0.15 * u_rain;
+        c = mix(c, u_weatherFog + u_flashColour * (0.3 * u_flash),
+                (guessed ? 0.5 : 0.5 * (1.0 - exp(-zIt / (75.0 * u_metre)))) * 0.7 * u_weatherHaze * u_overcast);
+    }
+    return c;
+}
 )GLSL" R"GLSL(
 void main()
 {
@@ -1403,12 +1434,26 @@ void main()
     // or 1% of the way, it's the ground's look and gets the ground's effects. (Taken for "seen through",
     // a stadium's floor lost its shadows, AO and detail everywhere but right around you.)
     bool overGround = false;
+    float seeShare = 0.0;  // how much of it is what's seen through (1: all; less: faint haze, smoke - the ground's look under it)
     if (!sky && !overSky && u_seeShotOn > 0.5 && abs(d - textureLod(u_seeDepth, v_uv, 0.0).r) < 1e-7) {
         vec3 drawn = texture(u_color, v_uv).rgb, shot = textureLod(u_seeShot, v_uv, 0.0).rgb;
         // (By more than a nudge: a stadium lays a faint overlay over its whole floor and stands, drawn
         // without depth, floating above the dirt in places - it moved the floor's colour a few steps and
         // took everything past ~15 m for "seen through": no shadows there. A tree's leaves change it a lot.)
-        overGround = any(greaterThan(abs(drawn - shot), vec3(8.5 / 255.0)));
+        // How much: what has a colour of its own (a tree's leaves: the hue changes) all of it seen
+        // through, as before; what only greys or lightens it evenly (a supercross stadium's smoke and light
+        // haze) only when that's strong - faint, it's the ground's own look under it, a share seen
+        // through. (All or nothing, the dirt's look went in blotches the smoke's shape, the game's own
+        // ground showing through: the user's "glitch".)
+        vec3 shift = drawn - shot;
+        float moved = max(abs(shift.r), max(abs(shift.g), abs(shift.b)));
+        float tinted = smoothstep(0.25, 0.5, (max(shift.r, max(shift.g, shift.b)) - min(shift.r, min(shift.g, shift.b))) / max(moved, 1e-4));
+        // (Only lighter, in every channel: light - a coloured glow too, the blue of a stadium's tower -
+        // laid over the ground, as haze is. A leaf darkens a channel of the dirt behind it at least.)
+        tinted *= 1.0 - step(-2.0 / 255.0, min(shift.r, min(shift.g, shift.b)));
+        float from = mix(48.0, 8.5, tinted) / 255.0;
+        seeShare = smoothstep(from, from + mix(48.0, 4.0, tinted) / 255.0, moved);
+        overGround = seeShare > 0.0;
         // Only what's known to stand in front: where no see-through draw's own depth was drawn (one that
         // couldn't be drawn again), it's taken for the ground's own look.
         if (overGround && u_ownDepthOn > 0.5) {
@@ -1421,6 +1466,8 @@ void main()
                     overGround = false;
             }
         }
+        if (!overGround)
+            seeShare = 0.0;
     }
 
 )GLSL" R"GLSL(
@@ -1434,35 +1481,10 @@ void main()
 
     if (sky) {
         c = SkyLook(c, dir);
-    } else if (overSky || overGround) {
-        // Its own look, lit by the time of day as the ground is, hazed as far off as it is: where its draw
-        // was repeated into a depth of ours (SeeThroughDepth), its own distance - the whole tree alike.
-        // Where not (a draw that couldn't be repeated): over the sky, half the haze or fog a far hill
-        // gets; over the ground, as far as what's behind it, the most it can be. (That alone outlined
-        // the fence and the ground's far edge behind a tree through its leaves, in rain and snow: its
-        // top hazed as the far hill behind, its foot as the near ground.)
-        float zBehind = -p.z;
-        float zOwn = -1.0;
-        if (u_ownDepthOn > 0.5) {
-            float od = textureLod(u_ownDepth, v_uv, 0.0).r;
-            if (od < 1.0)
-                zOwn = -ViewPos(v_uv, od).z;
-        }
-        bool known = zOwn > 0.0;
-        float zIt = known ? (overSky ? zOwn : min(zOwn, zBehind)) : zBehind;
-        bool guessed = overSky && !known;
-        if (u_tod > 0.5) {
-            c *= u_tint * u_exposure;
-            c = mix(c, vec3(Luma(c)), u_desaturate);
-            c = mix(c, HazeColour(dir), guessed ? 0.45 * u_haze : (1.0 - exp(-zIt / (450.0 * u_metre))) * 0.8 * u_haze);
-        }
-        if (u_overcast > 0.0) {
-            c = mix(c, vec3(Luma(c)) * vec3(0.96, 0.99, 1.04), 0.25 * u_overcast);
-            c *= 1.0 - 0.15 * u_rain;
-            c = mix(c, u_weatherFog + u_flashColour * (0.3 * u_flash),
-                    (guessed ? 0.5 : 0.5 * (1.0 - exp(-zIt / (75.0 * u_metre)))) * 0.7 * u_weatherHaze * u_overcast);
-        }
+    } else if (overSky || seeShare > 0.999) {
+        c = SeeThroughLook(c, p, dir, overSky);
     } else {
+        vec3 seenThrough = seeShare > 0.0 ? SeeThroughLook(c, p, dir, false) : c;
         float z = -p.z;
         vec3 albedo = c;  // what the headlight lights: the surface before the sun's shadows
         vec3 nView = vec3(0.0, 0.0, 1.0);
@@ -1706,6 +1728,9 @@ void main()
             float clear = u_depthOk > 0.5 ? exp(-z / (150.0 * u_metre) * u_weatherHaze) : 1.0;
             c += albedo * u_flashColour * (1.5 * u_flash * lit * clear);
         }
+        // (Faint haze or smoke over the ground: the ground's look under it, its share seen through.)
+        if (seeShare > 0.0)
+            c = mix(c, seenThrough, seeShare);
     }
     // The debug view (Config::shadowView), over the 3D scene.
     if (u_shadowView > 0.5 && u_depthOk > 0.5 && !IsSky(textureLod(u_depth, v_uv, 0.0).r)) {

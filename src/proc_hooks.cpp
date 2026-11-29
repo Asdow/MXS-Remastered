@@ -235,6 +235,10 @@ int    g_activeUnit = 0;                     // glActiveTexture - GL_TEXTURE0
 GLuint g_boundTextures[16] = {};             // GL_TEXTURE_2D binding per unit
 bool   g_depthWrites = true;                 // glDepthMask, as the game left it
 bool   g_blending = false;                   // GL_BLEND, as the game left it
+bool   g_adding = false;                     // glBlendFunc's destination GL_ONE, as the game left it (glows)
+// The see-through haze's pictures, by program and texture (see kHugeSeeMetres).
+std::unordered_set<unsigned long long> g_hazeTextures;
+unsigned long long HazeKey(GLuint program, GLuint texture) { return static_cast<unsigned long long>(program) << 32 | texture; }
 std::unordered_map<GLuint, std::vector<GLuint>> g_vaoArrayBuffers;  // vertex arrays -> their buffers
 struct BufferUpdates { unsigned lastFrame = 0; int frames = 0; };
 struct AttribPointer { GLuint buffer = 0; GLint size = 0; GLenum type = 0; GLsizei stride = 0; uintptr_t offset = 0; };
@@ -6460,6 +6464,20 @@ void KeepOrCastWheels()
 
 }  // namespace
 
+void NoteBlendFunc(bool adding)
+{
+    g_adding = adding;
+}
+
+void NoteTexturesDeleted(int n, const unsigned int* textures)
+{
+    if (g_hazeTextures.empty() || !textures)
+        return;
+    for (int i = 0; i < n; ++i)
+        for (auto it = g_hazeTextures.begin(); it != g_hazeTextures.end();)
+            it = static_cast<GLuint>(*it & 0xFFFFFFFFu) == textures[i] ? g_hazeTextures.erase(it) : std::next(it);
+}
+
 void NoteDepthMask(bool on)
 {
     g_depthWrites = on;
@@ -6831,9 +6849,21 @@ void FlushShadowCasters()
 // (50 m at first: the crowd within it, drawn again in four goes a frame, still cost ~14 fps at a track's
 // stands - the user: "get rid of the depth treatment for all spectator crowd".)
 constexpr double kFarSeeMetres = 15.0, kShortSeeMetres = 3.0;
+// One wider than any tree (over kHugeSeeMetres along any side): a supercross stadium's haze - a sheet across
+// the whole arena, a grey ~7% over everything behind it - or a light's glow, not a thing standing in front:
+// not drawn again, so the ground behind keeps its look under it. (Drawn again, the dirt behind it was moved
+// 2 to 10 steps by the haze, across the "seen through" line here and there: the game's own ground showed
+// through in blotches - the user's "glitch".) A floor's decal that big is the ground's look anyway.
+constexpr double kHugeSeeMetres = 45.0;
+// The haze's pictures (its program and texture, once one of its draws is over kHugeSeeMetres): every draw
+// of them is haze, whatever its size. (The game draws the haze afresh each frame in pieces of changing
+// size: a piece under the size some frames was drawn again, and the ground behind it flickered between
+// its own look and the game's.) Forgotten when the game deletes the texture (another track's could reuse
+// the name for a tree's).
+// (g_hazeTextures: with the blend state, near the top.)
 // (F11: why the see-through draws asked about were drawn again or not, over the last whole frame - see
 // LogSeeThroughNeighbours. The heights in metres of the ones too tall: up to 6, up to 15, more.)
-enum SeeWhy { kSeeOff, kSeeNoCopy, kSeeNoIndices, kSeeOutside, kSeeNoView, kSeeNear, kSeeTall, kSeeLeftOut, kSeeWhys };
+enum SeeWhy { kSeeOff, kSeeNoCopy, kSeeNoIndices, kSeeOutside, kSeeNoView, kSeeNear, kSeeTall, kSeeLeftOut, kSeeHuge, kSeeWhys };
 struct SeeStats {
     int why[kSeeWhys] = {}, remembered = 0, measured = 0, tall[3] = {};
     long long indices = 0;  // (of the tall ones, in all)
@@ -6854,6 +6884,8 @@ bool FarAndShortSeeThrough(const DrawCall& draw, const GLfloat m[16])
     static const bool off = GetEnvironmentVariableA("MXCAM_TEST_NO_FAR_SEE", nullptr, 0) > 0;
     if (off || draw.count <= 0 || draw.count > 65536)
         return NoteSee(kSeeOff), false;
+    if (!g_hazeTextures.empty() && g_boundTextures[0] != 0 && g_hazeTextures.count(HazeKey(g_program, g_boundTextures[0])))
+        return NoteSee(kSeeHuge), true;
     // (Asked for every see-through draw - a crowd's thousands a frame, all from the same program and
     // vertex array: what's looked up for those is kept while they stay the same, and the view's once a
     // frame. Looked up afresh for each, this cost about as much as it saved.)
@@ -7050,6 +7082,24 @@ bool FarAndShortSeeThrough(const DrawCall& draw, const GLfloat m[16])
     }
     const double u = 3.2808;  // (game units: feet)
     const double away = kFarSeeMetres * u * view.scale, shortest = kShortSeeMetres * u * view.scale;
+    {
+        double widest = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            const double axis = std::sqrt(double(m[4 * k]) * m[4 * k] + double(m[4 * k + 1]) * m[4 * k + 1] + double(m[4 * k + 2]) * m[4 * k + 2]);
+            widest = std::fmax(widest, axis * (static_cast<double>(hi[k]) - lo[k]));
+        }
+        if (widest >= kHugeSeeMetres * u * view.scale) {
+            if (g_boundTextures[0] != 0 && g_hazeTextures.size() < 256)
+                g_hazeTextures.insert(HazeKey(g_program, g_boundTextures[0]));
+            static int told = 0;
+            if (told < 6) {
+                ++told;
+                Log("postfx: a see-through draw %.0f m across, %.0f m tall (program %u, %d indices): haze or a glow, not drawn again - "
+                    "the ground behind it keeps its look", widest / (u * view.scale), tall / (u * view.scale), g_program, draw.count);
+            }
+            return NoteSee(kSeeHuge), true;
+        }
+    }
     if (tall >= shortest) {
         NoteSee(kSeeTall);
         const double metres = tall / (u * view.scale);
@@ -7200,10 +7250,10 @@ void LogSeeThroughNeighbours()
         Log("postfx: F11 see-through, the last whole frame: left out (small, not right beside you) %d; drawn again: right beside "
             "you %d, too tall %d (to 6 m %d, to 15 m %d, taller %d; %lld indices in all), not measurable %d (not streamed or "
             "nothing handed over %d, its indices %d, outside what was handed over %d, the view %d, too many indices %d); sizes "
-            "remembered %d, measured %d",
+            "remembered %d, measured %d; left out as haze or a glow (over 45 m across) %d",
             w.why[kSeeLeftOut], w.why[kSeeNear], w.why[kSeeTall], w.tall[0], w.tall[1], w.tall[2], w.indices,
             w.why[kSeeNoCopy] + w.why[kSeeNoIndices] + w.why[kSeeOutside] + w.why[kSeeNoView] + w.why[kSeeOff], w.why[kSeeNoCopy],
-            w.why[kSeeNoIndices], w.why[kSeeOutside], w.why[kSeeNoView], w.why[kSeeOff], w.remembered, w.measured);
+            w.why[kSeeNoIndices], w.why[kSeeOutside], w.why[kSeeNoView], w.why[kSeeOff], w.remembered, w.measured, w.why[kSeeHuge]);
     }
     // The uniforms that differed, by name (asked of GL: only in an F11 frame).
     using PFN_GetActiveUniform = void(APIENTRY*)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, char*);
@@ -7706,7 +7756,10 @@ bool NoteDrawInner(const DrawCall& draw, bool timed)
             postfx::SnapshotSeeThrough();
         }
     }
-    if (!g_depthWrites && !g_terrain.isTerrain && postfx::WantsSeeThroughDepth())
+    // (Not a glow added onto the picture - a supercross stadium's light haze, a tower's glow: only light
+    // over what's behind it. Kept for its own depth, it stood in front of the ground and the ground's
+    // look went from under it - the game's own ground showing through in the glow's shape.)
+    if (!g_depthWrites && !g_terrain.isTerrain && postfx::WantsSeeThroughDepth() && !(g_blending && g_adding))
         KeepSeeThrough(draw);
     Part(0);
     if (!g_terrain.isTerrain && postfx::WantsSceneEnd())

@@ -150,6 +150,58 @@ int main()
     for (size_t i = 0; same && i < b.rows.size(); ++i)  // (the gaps from the kept states, a tenth of a second apart: within 0.05 s)
         same = b2.rows[i].name == b.rows[i].name && b2.rows[i].lapsDown == b.rows[i].lapsDown && std::fabs(b2.rows[i].gap - b.rows[i].gap) < 0.05;
     Check(same, "another track told first, the right one later: counted over from the race's start");
+    // Joined a race already going (watching): the recording starts 100 s in. Nobody crosses the start's
+    // checkpoints - before, nobody was counted, one rider at most on the board. Now all four, in order,
+    // the lapped one's laps down worked out from the race's clock.
+    standings::TestReset();
+    standings::NewRace(10, { "96", "94", "3", "26" }, { "Lawrence", "Roczen", "Tomac", "Prado" },
+                       { "crf450(2025)|x", "rmz450|x", "yz450f|x", "250sxf(2018)|x" }, -1, 0);
+    standings::SetCourse(1, gates, { 0, 1, 2, 3 }, { 3, 0, 1, 2, 3 });
+    for (int step = 50 * 100; step <= 50 * 220; ++step) {
+        const double t = step / 50.0;
+        batch.clear();
+        for (int r = 0; r < 4; ++r) {
+            float x, z;
+            At(speed[r] * t, x, z);
+            batch.push_back(standings::Sample{ r, x, z, t });
+        }
+        standings::Feed(10, batch);
+    }
+    standings::Board b3;
+    unsigned version3 = 0;
+    standings::Current(b3, version3);
+    printf("  joined 100 s in, at 220 s: lap %d\n", b3.lap);
+    for (size_t i = 0; i < b3.rows.size(); ++i)
+        printf("    %zu. %s -%.3f, %d laps down\n", i + 1, b3.rows[i].name.c_str(), b3.rows[i].gap, b3.rows[i].lapsDown);
+    // (At 220 s A has gone 5500 units: 13.75 laps round; D 2640: 6.6 - about 7 laps down.)
+    Check(b3.rows.size() == 4 && b3.rows[0].name == "Lawrence" && b3.rows[1].name == "Roczen" && b3.rows[2].name == "Tomac" &&
+              b3.rows[3].name == "Prado",
+          "joined mid-race: everyone on the board, in order");
+    // The same race counted from its start: the board joined mid-race must say the same (laps down are
+    // counted in checkpoints, so C - just short of the line - is a checkpoint-count 3 either way).
+    standings::TestReset();
+    standings::NewRace(11, { "96", "94", "3", "26" }, { "Lawrence", "Roczen", "Tomac", "Prado" },
+                       { "crf450(2025)|x", "rmz450|x", "yz450f|x", "250sxf(2018)|x" }, -1, 0);
+    standings::SetCourse(1, gates, { 0, 1, 2, 3 }, { 3, 0, 1, 2, 3 });
+    for (int step = 1; step <= 50 * 220; ++step) {
+        const double t = step / 50.0;
+        batch.clear();
+        for (int r = 0; r < 4; ++r) {
+            float x, z;
+            At(speed[r] * t, x, z);
+            batch.push_back(standings::Sample{ r, x, z, t });
+        }
+        standings::Feed(11, batch);
+    }
+    standings::Board whole;
+    unsigned wholeVersion = 0;
+    standings::Current(whole, wholeVersion);
+    bool sameLaps = whole.rows.size() == b3.rows.size() && whole.lap == b3.lap;
+    for (size_t i = 0; sameLaps && i < whole.rows.size(); ++i) {
+        printf("    from the start: %zu. %s, %d laps down\n", i + 1, whole.rows[i].name.c_str(), whole.rows[i].lapsDown);
+        sameLaps = whole.rows[i].name == b3.rows[i].name && whole.rows[i].lapsDown == b3.rows[i].lapsDown;
+    }
+    Check(sameLaps, "joined mid-race: the leader's lap and the laps down as if counted from the start (from the race's clock)");
     std::vector<int> places;
     unsigned placesVersion = 0;
     Check(standings::Places(places, placesVersion) && places.size() == 4 && places[0] == 1 && places[1] == 2 && places[2] == 3 && places[3] == 4,

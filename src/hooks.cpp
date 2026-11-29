@@ -88,6 +88,7 @@ decltype(&::glBindTexture)       real_glBindTexture       = nullptr;
 decltype(&::glDepthMask)         real_glDepthMask         = nullptr;
 decltype(&::glEnable)            real_glEnable            = nullptr;
 decltype(&::glDisable)           real_glDisable           = nullptr;
+decltype(&::glBlendFunc)         real_glBlendFunc         = nullptr;
 #ifdef _WIN32
 PFN_wglSwapBuffers               real_wglSwapBuffers      = nullptr;
 decltype(&::wglSwapLayerBuffers) real_wglSwapLayerBuffers = nullptr;
@@ -699,6 +700,14 @@ void APIENTRY Hook_glDisable(GLenum capability)
     real_glDisable(capability);
 }
 
+void APIENTRY Hook_glBlendFunc(GLenum source, GLenum destination)
+{
+    if (IsDumping())
+        DumpCall("glBlendFunc(0x%X, 0x%X)%s", source, destination, destination == GL_ONE ? ": added onto the picture (glows, light)" : "");
+    NoteBlendFunc(destination == GL_ONE);
+    real_glBlendFunc(source, destination);
+}
+
 void APIENTRY Hook_glBindTexture(GLenum target, GLuint texture)
 {
     NoteBindTexture(target, texture);
@@ -708,6 +717,7 @@ void APIENTRY Hook_glBindTexture(GLenum target, GLuint texture)
 void APIENTRY Hook_glDeleteTextures(GLsizei n, const GLuint* textures)
 {
     texfilter::TexturesDeleted(n, textures);
+    NoteTexturesDeleted(n, textures);
     real_glDeleteTextures(n, textures);
 }
 
@@ -845,6 +855,7 @@ const HookEntry* GetHookTable(size_t& count)
         MXCAM_HOOK(glTexParameteriv), MXCAM_HOOK(glTexParameterfv),
         MXCAM_HOOK(glDeleteTextures), MXCAM_HOOK(glBindTexture),
         MXCAM_HOOK(glDepthMask),    MXCAM_HOOK(glEnable),      MXCAM_HOOK(glDisable),
+        MXCAM_HOOK(glBlendFunc),
 #ifdef _WIN32
         MXCAM_HOOK(wglSwapBuffers), MXCAM_HOOK(wglSwapLayerBuffers),
         MXCAM_HOOK(wglGetProcAddress), MXCAM_HOOK(wglChoosePixelFormat),
@@ -937,6 +948,7 @@ MXCAM_EXPORT void glBindTexture(GLenum target, GLuint texture) { MXCAM_REAL(glBi
 MXCAM_EXPORT void glDepthMask(GLboolean flag) { MXCAM_REAL(glDepthMask); mxcam::Hook_glDepthMask(flag); }
 MXCAM_EXPORT void glEnable(GLenum capability) { MXCAM_REAL(glEnable); mxcam::Hook_glEnable(capability); }
 MXCAM_EXPORT void glDisable(GLenum capability) { MXCAM_REAL(glDisable); mxcam::Hook_glDisable(capability); }
+MXCAM_EXPORT void glBlendFunc(GLenum source, GLenum destination) { MXCAM_REAL(glBlendFunc); mxcam::Hook_glBlendFunc(source, destination); }
 MXCAM_EXPORT void glXSwapBuffers(void* display, unsigned long drawable)
 {
     MXCAM_REAL(glXSwapBuffers);

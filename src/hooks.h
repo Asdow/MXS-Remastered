@@ -64,6 +64,11 @@ void NoteBindTexture(unsigned int target, unsigned int texture);  // GLenum, GLu
 // smoke: blended, or not writing depth) cast no shadow-map shadows.
 void NoteDepthMask(bool on);
 void NoteCapability(unsigned int capability, bool on);  // GLenum
+// glBlendFunc as the game calls it: whether what's drawn is added onto the picture (destination GL_ONE:
+// glows, a stadium's light haze) - light over what's behind, not something standing in front of it.
+void NoteBlendFunc(bool adding);
+// glDeleteTextures as the game calls it (the see-through haze's textures forgotten).
+void NoteTexturesDeleted(int n, const unsigned int* textures);
 
 // The shadow casters held back this frame (static scenery: its geometry, program and textures
 // don't change during the frame) are drawn into the shadow map in one go, right before the

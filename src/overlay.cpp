@@ -5832,7 +5832,7 @@ void StandingsFrame(HWND window, double now)
             char gap[24] = "";
             if (i > 0 && r.lapsDown > 0)
                 snprintf(gap, sizeof gap, "-%d LAP%s", r.lapsDown, r.lapsDown > 1 ? "S" : "");
-            else if (i > 0)
+            else if (i > 0 && r.gap >= 0)  // (not known yet: no gap shown)
                 snprintf(gap, sizeof gap, "-%.3f", r.gap);
             const float gapW = Width(kFontSection, gap, textPx);
             if (gap[0])
@@ -5920,7 +5920,7 @@ void StandingsFrame(HWND window, double now)
             char gap[24] = "";
             if (i > 0 && r.lapsDown > 0)
                 snprintf(gap, sizeof gap, "-%d LAP%s", r.lapsDown, r.lapsDown > 1 ? "S" : "");
-            else if (i > 0)
+            else if (i > 0 && r.gap >= 0)  // (not known yet: no gap shown)
                 snprintf(gap, sizeof gap, "-%.3f", r.gap);
             const float gapW = Wide(kFontBoard, gap, textPx);
             if (gap[0])
@@ -6013,7 +6013,7 @@ void StandingsFrame(HWND window, double now)
         char gap[24] = "";
         if (i > 0 && r.lapsDown > 0)
             snprintf(gap, sizeof gap, "-%d LAP%s", r.lapsDown, r.lapsDown > 1 ? "S" : "");
-        else if (i > 0)
+        else if (i > 0 && r.gap >= 0)  // (not known yet: no gap shown)
             snprintf(gap, sizeof gap, "-%.3f", r.gap);
         const float gapW = Wide(kFontBoard, gap, textPx);
         if (gap[0])
@@ -6127,12 +6127,17 @@ void OverlayNameTags(NameTag* tags, int count, int width, int height, float dt, 
         const TagVertex c{ x + w, y + h, t.z, u, u, plate }, d{ x, y + h, t.z, u, u, plate };
         g_tagBatch.insert(g_tagBatch.end(), { a, b, c, a, c, d });
         if (placeText[0]) {
-            const uint32_t gold = Rgba(255, 196, 64, 0.92f * t.alpha);
-            const TagVertex pa{ x, y, t.z, u, u, gold }, pb{ x + placeW, y, t.z, u, u, gold };
-            const TagVertex pc{ x + placeW, y + h, t.z, u, u, gold }, pd{ x, y + h, t.z, u, u, gold };
+            // (The podium: 1st gold, 2nd silver, 3rd bronze, a dark number on them; the rest dark grey, a white one.)
+            const bool podium = t.place <= 3;
+            const uint32_t block = t.place == 1 ? Rgba(255, 196, 64, 0.94f * t.alpha)
+                                 : t.place == 2 ? Rgba(200, 204, 212, 0.94f * t.alpha)
+                                 : t.place == 3 ? Rgba(205, 127, 50, 0.94f * t.alpha)
+                                                : Rgba(40, 42, 48, 0.88f * t.alpha);
+            const TagVertex pa{ x, y, t.z, u, u, block }, pb{ x + placeW, y, t.z, u, u, block };
+            const TagVertex pc{ x + placeW, y + h, t.z, u, u, block }, pd{ x, y + h, t.z, u, u, block };
             g_tagBatch.insert(g_tagBatch.end(), { pa, pb, pc, pa, pc, pd });
             TagText(placeText, std::round(x + 0.5f * (placeW - TextWidth(kFontTab, placeText, 0) * k)), y + padY, t.z, k,
-                    Rgba(20, 20, 24, 0.96f * t.alpha));
+                    podium ? Rgba(20, 20, 24, 0.96f * t.alpha) : Rgba(255, 255, 255, 0.94f * t.alpha));
         }
         TagText(t.name, x + placeW + padX, y + padY, t.z, k, Rgba(255, 255, 255, 0.94f * t.alpha));
     }
