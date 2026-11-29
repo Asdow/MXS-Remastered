@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -397,6 +398,64 @@ public:
             skins_[s.id] = s.skin;
         }
     }
+    // Whether pairs[at] is in the best pairing of the riders and lines around it by a clear margin (1.0): the
+    // group - riders and lines linked to it by pairs not far worse (+4) - all its pairings tried (5 riders at
+    // most), each rider with one of its lines or none (8, as a pair that bad isn't made); the best with this
+    // pair against the best without it. (Those already taken this time round aren't in it.)
+    template <class Pair>
+    static bool SureTogether(const std::vector<Pair>& pairs, size_t at, const std::unordered_map<unsigned, int>& taken,
+                             const std::vector<char>& slotTaken)
+    {
+        const Pair& p = pairs[at];
+        std::vector<unsigned> ids{ p.id };
+        std::vector<int> slots{ p.slot };
+        const auto Has = [](const auto& v, auto x) { return std::find(v.begin(), v.end(), x) != v.end(); };
+        for (int pass = 0; pass < 3; ++pass)
+            for (const Pair& q : pairs) {
+                if (q.cost > p.cost + 4.0 || taken.count(q.id) || slotTaken[static_cast<size_t>(q.slot)])
+                    continue;
+                if (Has(ids, q.id) || Has(slots, q.slot)) {
+                    if (!Has(ids, q.id))
+                        ids.push_back(q.id);
+                    if (!Has(slots, q.slot))
+                        slots.push_back(q.slot);
+                }
+            }
+        if (ids.size() > 5 || slots.size() > 8)
+            return false;
+        // Each rider's choices: its pairs in the group.
+        std::vector<std::vector<std::pair<int, double>>> choices(ids.size());
+        for (const Pair& q : pairs)
+            if (!taken.count(q.id) && !slotTaken[static_cast<size_t>(q.slot)] && Has(slots, q.slot))
+                for (size_t k = 0; k < ids.size(); ++k)
+                    if (ids[k] == q.id)
+                        choices[k].push_back({ q.slot, q.cost });
+        constexpr double kNone = 8.0;
+        double with = 1e9, without = 1e9;
+        std::vector<int> used;
+        // (Every pairing, depth first: the rider k on, at total so far; whether this pair is in it.)
+        std::function<void(size_t, double, bool)> Try = [&](size_t k, double total, bool hasIt) {
+            if (total >= std::max(with, without))
+                return;
+            if (k == ids.size()) {
+                double& best = hasIt ? with : without;
+                best = std::min(best, total);
+                return;
+            }
+            Try(k + 1, total + kNone, hasIt);
+            for (const auto& c : choices[k]) {
+                if (std::find(used.begin(), used.end(), c.first) != used.end())
+                    continue;
+                const bool isIt = ids[k] == p.id && c.first == p.slot;
+                used.push_back(c.first);
+                Try(k + 1, total + c.second, hasIt || isIt);
+                used.pop_back();
+            }
+        };
+        Try(0, 0.0, false);
+        return with < 1e8 && without > with + 1.0;
+    }
+
     void Match(double now, double worldSize)
     {
         for (auto it = paths_.begin(); it != paths_.end();) {
@@ -548,6 +607,12 @@ public:
                 if ((q.id == p.id && !slotTaken[static_cast<size_t>(q.slot)]) || (q.slot == p.slot && !taken.count(q.id)))
                     sure = false;
             }
+            // Not sure one at a time - two side by side, each about as like the other's line as its own: sure
+            // as a group, when the riders near it and the lines they might be are best paired one way, by a
+            // clear margin, with this pair in it. (One at a time, both went without a name till they parted;
+            // one that came into sight beside another never had one.)
+            if (!sure)
+                sure = SureTogether(pairs, i, taken, slotTaken);
             const auto had = taken_.find(p.id);
             if (!sure && (had == taken_.end() || had->second != p.slot))
                 continue;
