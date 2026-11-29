@@ -499,6 +499,26 @@ Source Step(double now, double world)
     return out;
 }
 
+bool PositionAt(int slot, double steady, double world, double& x, double& z)
+{
+    const Playing& p = g_play;
+    if (!p.on || slot < 0 || static_cast<size_t>(slot) >= p.riders.size() || world <= 0)
+        return false;
+    const std::vector<Where>& path = p.riders[static_cast<size_t>(slot)];
+    const double tick = Predicted(p, steady);
+    const auto after = std::lower_bound(path.begin(), path.end(), tick, [](const Where& w, double t) { return w.tick < t; });
+    if (after == path.end() || after == path.begin())
+        return false;
+    const Where &b = *after, &a = *(after - 1);
+    const double span = double(b.tick) - a.tick;
+    if (span <= 0 || span > kTicks)
+        return false;  // (not riding between them)
+    const double f = (tick - a.tick) / span;
+    x = (a.x + (b.x - a.x) * f) * world;
+    z = (a.z + (b.z - a.z) * f) * world;
+    return true;
+}
+
 void Report(FILE* out)
 {
     const Playing& p = g_play;

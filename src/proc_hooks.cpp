@@ -3019,6 +3019,7 @@ void StartTrace(double seconds)
     swprintf_s(path, L"%sMXS_REMASTERED_trace.csv", LogDirectory());
     postfx::RequestMarksDump();  // (and a picture of the tire marks map around you)
     gamertags::Report();         // (and who the gamer tags took each rider for)
+    postfx::RequestTagsReport(); // (and each one's tag drawn, or why not)
     tilled::Report();            // (and the tilled dirt's rows learnt)
     g_trace = _wfsopen(path, L"w", _SH_DENYWR);
     if (!g_trace) {

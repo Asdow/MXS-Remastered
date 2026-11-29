@@ -56,7 +56,7 @@ bool Watching();
 // For tests: the recorded file's bytes as they're written, and the matching, without the thread.
 void TestStart(double worldSize);
 void TestFeed(const char* bytes, size_t count, double now);
-void TestMatch(double now);
+void TestMatch(double now, double clock = 0.0, bool replay = false);  // (replay: as Match, a saved replay watched)
 int  TestSlotOf(int i);  // the rider riders[i] is taken for (its place in the file's list), -1 none
 int  TestOwnSlot();
 unsigned TestTrackOf(int i);  // which rider followed from frame to frame it is (0 none)

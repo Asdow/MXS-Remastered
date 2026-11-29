@@ -36,6 +36,11 @@ struct Source {
 };
 Source Step(double now, double worldSize);
 
+// While a replay is watched (the reader's thread, after Step): where the replay's rider slot is at the moment
+// that was steady (the same clock as Step's) - game units, the track width world - as the game draws it then
+// (it plays the file: no network's delay to guess). False: not there then (not riding, gone) or no replay.
+bool PositionAt(int slot, double steady, double world, double& x, double& z);
+
 // F11 (the gamer tags' report): which replay, where in it, how surely.
 void Report(FILE* out);
 

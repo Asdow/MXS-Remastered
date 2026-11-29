@@ -410,7 +410,7 @@ bool DecodeLogo() { return DecodePng(kLogoPng, sizeof kLogoPng, g_logoImage); }
 // The standings' logo (standings_logo_png.h), packed under the menu's.
 DecodedImage g_standingsLogoImage;
 AtlasImage   g_standingsLogo;
-constexpr float kStandingsLogoHeight = 48.0f;
+constexpr float kStandingsLogoHeight = 84.0f;  // (drawn up to 54 x the board's size: kept sharp, as Top of the Moto's)
 // The Top of the Moto Media skin's (standings_logo_totm_png.h), under it: drawn bigger, centred over the board.
 DecodedImage g_standingsLogoTotmImage;
 AtlasImage   g_standingsLogoTotm;
@@ -5732,7 +5732,7 @@ void StandingsFrame(HWND window, double now)
     const int rows = have ? static_cast<int>(board.rows.size()) : 1;
     const int skin = GetConfig().standingsSkin;
     // (Title bar and column strip; Top of the Moto: its logo over those; the default: its title alone.)
-    const float headU = skin == 1 ? 48.0f : skin == 2 ? 106.0f : 28.0f;
+    const float headU = skin == 1 || skin == 2 ? 106.0f : 28.0f;  // (Monster and Top of the Moto: the logo big over the title)
     const float ui = Clamp(height / 1080.0f, 0.6f, 2.0f);
     const auto Lay = [&](float& x, float& y, float& w, float& h, float& u, float& pin, float& pinX, float& pinY) {
         u = ui * static_cast<float>(g_boardPlace.size);
@@ -5981,25 +5981,25 @@ void StandingsFrame(HWND window, double now)
     const uint32_t blue = Rgba(52, 116, 196, 1.0f), blueText = Rgba(84, 146, 226, 1.0f);
     const uint32_t green = Rgba(128, 196, 60, 1.0f), yours = Rgba(128, 196, 60, 0.26f);
     RoundedRect(px, py, pw, ph, U(4), card);
-    // Title bar: the logo, then STANDINGS over the leader's lap.
-    const float barH = U(30);
-    float titleX = px + U(10);
+    // The logo big over it all, as Top of the Moto's (the user); then a bar: STANDINGS, and the race's
+    // timer and laps on the right in Supercross blue.
+    const float logoH = U(62);
     if (g_standingsLogo.valid) {
-        const float lh = U(26), lw = std::round(lh * g_standingsLogo.w / g_standingsLogo.h);
-        const float lx = px + U(6), ly = std::round(py + (barH - lh) * 0.5f);
+        const float lh = U(54), lw = std::round(lh * g_standingsLogo.w / g_standingsLogo.h);
+        const float lx = std::round(px + (pw - lw) * 0.5f), ly = std::round(py + (logoH - lh) * 0.5f);
         Quad(lx, ly, lx + lw, ly + lh, g_standingsLogo.u0, g_standingsLogo.v0, g_standingsLogo.u1, g_standingsLogo.v1, White(1.0f));
-        titleX = lx + lw + U(8);
-        Rect(titleX - U(5), py + U(5), std::fmax(1.0f, U(1)), barH - U(10), Rgba(90, 90, 96, 1.0f));  // (a thin line between, as theirs)
     }
+    const float barY = py + logoH, barH = U(26);
+    Rect(px, barY, pw, barH, stripBack);
     // (The race: its timer from the gate dropping - its time left counting down, or a race of laps
     // its lap and time - then the laps to go and FINISHED; before the gate, how long it is.)
     char lapText[32];
     standings::StatusText(board, lapText, sizeof lapText);
-    const float titlePx = U(17), lapPx = U(13);
-    Draw(kFontBoard, titleX, py - U(1), "Standings", white, titlePx);
-    Draw(kFontBoard, titleX, py + U(14), lapText, blueText, lapPx);
+    const float titlePx = U(19), lapPx = U(15);
+    Draw(kFontBoard, px + U(12), std::round(barY + (barH - titlePx) * 0.5f), "Standings", white, titlePx);
+    Draw(kFontBoard, px + pw - U(12) - Wide(kFontBoard, lapText, lapPx), std::round(barY + (barH - lapPx) * 0.5f), lapText, blueText, lapPx);
     // The columns, under a blue rule.
-    const float stripY = py + barH, stripH = U(18), smallPx = U(13);
+    const float stripY = barY + barH, stripH = U(18), smallPx = U(13);
     Rect(px, stripY, pw, std::fmax(1.0f, U(2)), blue);
     Rect(px, stripY + std::fmax(1.0f, U(2)), pw, stripH - std::fmax(1.0f, U(2)), stripBack);
     const float stripText = std::round(stripY + U(1) + (stripH - smallPx) * 0.5f);
@@ -6093,7 +6093,7 @@ bool OverlayListeningForKey()
 
 bool OverlayPanelOpen() { return g_panel.open; }
 
-void OverlayNameTags(NameTag* tags, int count, int width, int height, float dt, bool stateSaved, int depthFunc)
+void OverlayNameTags(NameTag* tags, int count, int width, int height, float dt, bool stateSaved, int depthFunc, bool report)
 {
     if (!g_glLoaded || !g_glAvailable || count <= 0 || width <= 0 || height <= 0)
         return;
@@ -6141,8 +6141,11 @@ void OverlayNameTags(NameTag* tags, int count, int width, int height, float dt, 
                 }
             }
         }
-        if (!fits || wanted > 2.6f * h)
+        if (!fits || wanted > 2.6f * h) {
+            if (report)
+                Log("gamer tags: F11: %s's tag crowded out (nearer riders' tags over its place, two lines up)", t.name);
             continue;
+        }
         float lift = wanted;
         if (t.lift) {
             *t.lift += (wanted - *t.lift) * (1.0f - std::exp(-12.0f * dt));

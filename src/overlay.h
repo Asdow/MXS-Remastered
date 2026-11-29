@@ -27,7 +27,7 @@ struct NameTag {
     int         place = 0;     // the rider's place in the race (1 the leader), shown in front; 0 none
     float*      lift = nullptr;  // kept with the rider: how far it has moved up, out of another's way
 };
-void OverlayNameTags(NameTag* tags, int count, int width, int height, float dt, bool stateSaved, int depthFunc);
+void OverlayNameTags(NameTag* tags, int count, int width, int height, float dt, bool stateSaved, int depthFunc, bool report = false);
 
 // Hiding the game's HUD and cursor while riding (OTHER tab: Config::hideHud / hideCursor).
 // They're hidden while the 3D scene is on screen (riding, spectating, a replay; never the game's

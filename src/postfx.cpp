@@ -8418,6 +8418,8 @@ void UploadTilled(int unit)
 }
 
 // ---- Gamer tags (Config::gamerTags, gamertags.h) --------------------------------------------------
+// F11: each named rider's tag this once - drawn, or why not - into the log (RequestTagsReport).
+bool g_tagsReport = false;
 // Watching: the rider the camera follows (the recording's slot, to standings::SetWatched). A chase or helmet
 // camera: the nearest rider in front of it (within 9 m); a trackside (TV) camera: the one it's aimed at -
 // nearest the middle of the view. Another one only once it has been for 0.6 s (a rider passing close by
@@ -8545,24 +8547,38 @@ void GamerTagsNow(int w, int h, bool stateSaved, GLint depthFunc = 0)
     const bool havePlaces = cfg.gamerTagPlace && standings::Places(places, placesVersion);
     for (size_t i = 0; i < riders.size(); ++i) {
         const gamertags::Tag tag = gamertags::Of(static_cast<int>(i));
-        if (!tag.name[0] || tag.fade <= 0.0f)  // (you: no name)
-            continue;
         const Vec3 at = Vec3{ riders[i][0], riders[i][1], riders[i][2] } + up * (1.25 * g_unitsPerMetre);
         const Vec3 eye = TransformPoint(g_frame.rendered, at);
         const double distance = Length(eye);
-        if (distance >= reach || distance < 1.0 * g_unitsPerMetre)
+        const auto Told = [&](const char* what) {
+            if (g_tagsReport)
+                Log("gamer tags: F11: rider drawn %zu (%s), %.0f m off: %s", i + 1, tag.name[0] ? tag.name : "no name", distance / g_unitsPerMetre,
+                    what);
+        };
+        if (!tag.name[0] || tag.fade <= 0.0f) {  // (you: no name)
+            Told(tag.name[0] ? "its tag still fading in" : "not told apart (no name)");
             continue;
+        }
+        if (distance >= reach || distance < 1.0 * g_unitsPerMetre) {
+            Told(distance >= reach ? "further than the tags' distance" : "at the camera (the rider followed)");
+            continue;
+        }
         const double clip[4] = {
             viewProj[0] * at.x + viewProj[4] * at.y + viewProj[8] * at.z + viewProj[12],
             viewProj[1] * at.x + viewProj[5] * at.y + viewProj[9] * at.z + viewProj[13],
             viewProj[2] * at.x + viewProj[6] * at.y + viewProj[10] * at.z + viewProj[14],
             viewProj[3] * at.x + viewProj[7] * at.y + viewProj[11] * at.z + viewProj[15],
         };
-        if (clip[3] < 0.1)
+        if (clip[3] < 0.1) {
+            Told("behind the camera");
             continue;
+        }
         const double nx = clip[0] / clip[3], ny = clip[1] / clip[3], nz = clip[2] / clip[3];
-        if (std::fabs(nx) > 1.2 || std::fabs(ny) > 1.2 || std::fabs(nz) >= 1.0)
+        if (std::fabs(nx) > 1.2 || std::fabs(ny) > 1.2 || std::fabs(nz) >= 1.0) {
+            Told("off the screen");
             continue;
+        }
+        Told("its tag drawn (unless crowded out, or behind something - hills, objects - as a sign there would be)");
         // (Fading out over the last fifth of the distance, and right in front of the camera.)
         const double fade = tag.fade * Clamp((reach - distance) / (0.2 * reach), 0.0, 1.0) *
                             Clamp((distance / g_unitsPerMetre - 1.0) / 1.5, 0.0, 1.0);
@@ -8582,7 +8598,8 @@ void GamerTagsNow(int w, int h, bool stateSaved, GLint depthFunc = 0)
     }
     const double drawFrom = Seconds();
     if (!tags.empty())
-        OverlayNameTags(tags.data(), static_cast<int>(tags.size()), w, h, static_cast<float>(dt), stateSaved, depthFunc);
+        OverlayNameTags(tags.data(), static_cast<int>(tags.size()), w, h, static_cast<float>(dt), stateSaved, depthFunc, g_tagsReport);
+    g_tagsReport = false;
     // (What it costs, for the log: now and then, a few times.)
     static double spent = 0;
     static int frames = 0, told = 0, shown = 0, seen = 0;
@@ -9643,6 +9660,8 @@ void NoteRiderPartCast(bool piece)
 {
     (piece ? g_riderPieceCast : g_riderPartCast) = true;
 }
+
+void RequestTagsReport() { g_tagsReport = true; }
 
 bool ThirdPersonCamera()
 {

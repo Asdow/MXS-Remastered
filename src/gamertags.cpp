@@ -456,7 +456,34 @@ public:
         return with < 1e8 && without > with + 1.0;
     }
 
-    void Match(double now, double worldSize)
+    // A rider drawn (its path) against the replay's rider slot: the mean distance over its last 0.8 s (30 at
+    // most each), the replay's rider where it was at each moment (the frame clock less clock); count: how many.
+    static double ReplayCost(const std::deque<Seen>& path, int slot, double now, double clock, double worldSize, int& count)
+    {
+        double sum = 0;
+        count = 0;
+        int skip = 0;
+        for (auto seen = path.rbegin(); seen != path.rend() && now - seen->t < 0.8; ++seen) {
+            if (skip++ % 2)
+                continue;  // (every other one is enough)
+            double x = 0, z = 0;
+            if (!replayfeed::PositionAt(slot, seen->t - clock, worldSize, x, z))
+                continue;
+            const double d = std::hypot(x - seen->x, z - seen->z);
+            if (count == 0 && d > 40.0) {  // (nowhere near it lately: not worth the rest)
+                count = 0;
+                return 1e9;
+            }
+            sum += std::min(d, 30.0);
+            ++count;
+        }
+        return count ? sum / count : 1e9;
+    }
+
+    // replay: a saved replay is watched (replayfeed.h) - the game plays the file, so each rider drawn is
+    // whoever it has right there at the moment it's drawn, no delay to guess (guessed - up to 2.5 s each, as
+    // live - a pack's riders took one another's names); clock: the frame clock less the steady one.
+    void Match(double now, double worldSize, double clock = 0.0, bool replay = false)
     {
         for (auto it = paths_.begin(); it != paths_.end();) {
             std::deque<Seen>& path = it->second;
@@ -523,10 +550,50 @@ public:
             }
             return count >= 3 ? sum / weight : 1e9;
         };
+        // A replay: where it's thought to be can be a tenth of a second or so off what's drawn - the same for
+        // every rider (its clock's, not each one's): the shift (-0.3..+0.3 s) that fits the riders drawn best,
+        // each to whichever of the replay's riders fits it - in a pack, a tenth late put each one on the line of
+        // the one just ahead.
+        double replayShift = 0.0;
+        if (replay) {
+            double best = 1e18;
+            for (double shift = -0.3; shift <= 0.301; shift += 0.05) {
+                double total = 0;
+                for (const auto& entry : paths_) {
+                    if (!InSight(entry.second, now))
+                        continue;
+                    double nearest = 30.0;
+                    for (size_t s = 0; s < recording.riders.size(); ++s) {
+                        int count = 0;
+                        const double c = ReplayCost(entry.second, static_cast<int>(s), now, clock - shift, worldSize, count);
+                        if (count >= 3)
+                            nearest = std::min(nearest, c);
+                    }
+                    total += nearest;
+                }
+                if (total < best) {
+                    best = total;
+                    replayShift = -shift;
+                }
+            }
+        }
         for (const auto& entry : paths_) {
             const std::deque<Seen>& path = entry.second;
             if (!InSight(path, now))
                 continue;
+            if (replay) {
+                const auto had = taken_.find(entry.first);
+                for (size_t s = 0; s < recording.riders.size(); ++s) {
+                    int count = 0;
+                    const double cost = ReplayCost(path, static_cast<int>(s), now, clock + replayShift, worldSize, count);
+                    if (count < 3)
+                        continue;
+                    const bool mine = had != taken_.end() && had->second == static_cast<int>(s);
+                    if (cost < (mine ? 12.0 : 8.0))
+                        pairs.push_back(Pair{ mine ? cost - 0.5 : cost, entry.first, static_cast<int>(s), count, 0.0 });
+                }
+                continue;
+            }
             const Seen& last = path.back();
             const auto had = taken_.find(entry.first);
             const bool doubt = doubt_.count(entry.first) != 0;
@@ -828,7 +895,9 @@ void Publish()
         // (Yours: the one who is you in the recording (OwnSlot: voted on, not the recording's word alone,
         // which in a race against bots can be one of them; never by a name - every bot has the same one).
         // Not the rider held as yours as drawn: that can be the one beside you for a moment.)
-        const bool you = t.second == m.OwnSlot();
+        // Watching (a saved replay, a race you're not in), nobody is you: the recording's own word for it is
+        // whoever recorded it - in a replay of someone else's race, a rider whose name then never showed.
+        const bool you = !TheShared().watching && t.second == m.OwnSlot();
         named.push_back(Named{ t.first, t.second, you ? std::string() : r.name });
     }
     Shared& s = TheShared();
@@ -1094,7 +1163,7 @@ void Work()
         if (now - matchedAt >= 0.15) {
             matchedAt = now;
             if (live)
-                m.Match(Steady() + s.clock, s.worldSize);
+                m.Match(Steady() + s.clock, s.worldSize, s.clock, source.replay);
             Publish();
         }
         if (s.report.exchange(false)) {
@@ -1264,7 +1333,9 @@ void Frame(double now, bool on, const float (*riders)[3], const unsigned* skins,
         Track& t = g_tracks[static_cast<size_t>(best)];
         std::copy(riders[i], riders[i] + 3, t.pos);
         t.skin = skins ? skins[i] : 0;
-        if (i == own && t.id != g_ownId) {
+        if (own < 0 && s.watching) {  // (watching: nobody drawn is yours - not the one held from before)
+            g_ownId = g_ownCandidate = 0;
+        } else if (i == own && t.id != g_ownId) {
             if (t.id != g_ownCandidate) {
                 g_ownCandidate = t.id;
                 g_ownCandidateSince = now;
@@ -1361,7 +1432,7 @@ void TestFeed(const char* bytes, size_t count, double now)
     TheMatcher().Grew(now);
 }
 
-void TestMatch(double now)
+void TestMatch(double now, double clock, bool replay)
 {
     std::vector<Seen> seen;
     {
@@ -1369,7 +1440,7 @@ void TestMatch(double now)
         seen.swap(TheShared().seen);
     }
     TheMatcher().Add(seen);
-    TheMatcher().Match(now, TheShared().worldSize);
+    TheMatcher().Match(now, TheShared().worldSize, clock, replay);
     Publish();
 }
 
