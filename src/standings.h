@@ -74,9 +74,30 @@ bool Current(Board& out, unsigned& version);
 // Every rider's place (by its slot: 1 the leader, 0 not counted yet), as Current.
 bool Places(std::vector<int>& out, unsigned& version);
 
-// Your place in the race (1 the leader) and of how many on the board's count; false when not known
-// (watching, or not counted yet).
+// Watching (a race you're not in, or a saved replay): the rider the camera follows (its slot; -1: riding -
+// yourself). The board marks it as yours would be, and the lap timer shows its laps (LapOf).
+void SetWatched(int slot);
+int  Watched();
+
+// Your place in the race (1 the leader) and of how many on the board's count - the rider watched's, while
+// watching; false when not known (not counted yet).
 bool OwnPlace(int& place, int& of);
+
+// A rider's laps as the board has counted them (for the lap timer, while watching): the lap it's on (1 the
+// first), this lap so far (seconds; -1 not known - taken up mid-race), its gates passed this lap and the
+// lap's gates, its best whole lap (-1 none), how far behind (+) or ahead of that best it was at its last
+// gate, and - for a few seconds after a lap ends - that lap's time. False: nothing counted for it.
+struct RiderLap {
+    int    lap = 0;
+    double current = -1;
+    int    split = 0, gates = 0;
+    double best = -1;
+    bool   haveGap = false;
+    double gap = 0;
+    bool   justEnded = false;  // current is the lap just ended
+    bool   finished = false;   // over the line at the race's end
+};
+bool LapOf(int slot, RiderLap& out);
 
 // What the board's header says of the race: "14:32 + 1 LAP" (its time left, counting down), "2 LAPS TO GO",
 // "LAST LAP", "LAP 3/8  4:12", "FINISHED"; before the gate drops, the race's length ("20:00 + 1 LAP").

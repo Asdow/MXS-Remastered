@@ -366,7 +366,7 @@ void MakeBoard(Data& d)
             Row row;
             row.number = static_cast<size_t>(slot) < d.numbers.size() ? d.numbers[static_cast<size_t>(slot)] : std::string();
             row.name = static_cast<size_t>(slot) < d.names.size() ? d.names[static_cast<size_t>(slot)] : std::string();
-            row.you = slot == d.own;
+            row.you = slot == (Watched() >= 0 ? Watched() : d.own);
             row.slot = slot;
             row.maker = static_cast<size_t>(slot) < d.makers.size() ? d.makers[static_cast<size_t>(slot)] : 0;
             // The gap at its last checkpoint: when the leader passed it (in the leader's own count; else,
@@ -731,6 +731,79 @@ bool Places(std::vector<int>& out, unsigned& version)
     return true;
 }
 
+namespace {
+std::atomic<int> g_watched{ -1 };
+}  // namespace
+
+void SetWatched(int slot) { g_watched = slot; }
+int  Watched() { return g_watched.load(); }
+
+bool LapOf(int slot, RiderLap& out)
+{
+    Data& d = D();
+    std::unique_lock<std::mutex> hold(d.lock, std::try_to_lock);
+    static RiderLap held;  // (busy counting: the last one)
+    static int heldSlot = -1;
+    if (!hold.owns_lock()) {
+        out = held;
+        return heldSlot == slot && held.lap > 0;
+    }
+    out = RiderLap{};
+    heldSlot = slot;
+    held = out;
+    const size_t f = d.first.size(), l = d.lap.size();
+    if (slot < 0 || static_cast<size_t>(slot) >= d.riders.size() || f == 0 || l == 0 || d.dropAt < 0)
+        return false;
+    const Rider& r = d.riders[static_cast<size_t>(slot)];
+    // (The time at a place in the race's order: -1 not counted - before it was taken up, or not yet.)
+    const auto At = [&](size_t place) {
+        return place >= r.base && place - r.base < r.times.size() ? r.times[place - r.base] : -1.0;
+    };
+    // Where each lap ends (its finish line) and starts: lap 1 from the gate's drop, to place f - 1; lap k + 2
+    // to f - 1 + (k + 1) l.
+    const auto End = [&](int lap) { return f - 1 + static_cast<size_t>(lap - 1) * l; };
+    const auto Start = [&](int lap) { return lap == 1 ? d.dropAt : At(End(lap - 1)); };
+    const size_t progress = r.Progress();
+    const int lap = progress < f ? 1 : 2 + static_cast<int>((progress - f) / l);
+    const size_t lapFrom = lap == 1 ? 0 : End(lap - 1) + 1;
+    out.lap = lap;
+    out.gates = static_cast<int>(lap == 1 ? f : l);
+    out.split = static_cast<int>(progress - lapFrom);
+    out.finished = r.finishedAt >= 0;
+    // Its whole laps' times (after the first: a start isn't a lap - as the lap timer's best), the best of them.
+    int bestLap = 0;
+    for (int k = 2; k < lap; ++k) {
+        const double a = Start(k), b = At(End(k));
+        if (a >= 0 && b >= 0 && (out.best < 0 || b - a < out.best)) {
+            out.best = b - a;
+            bestLap = k;
+        }
+    }
+    const double start = Start(lap);
+    if (start >= 0) {
+        out.current = (out.finished ? r.finishedAt : d.clock) - start;
+        // The lap just ended (its time, for 3 s) - or, over the line at the end, the last for good.
+        const double ended = lap >= 2 ? At(End(lap - 1)) : -1.0;
+        const double endedFrom = lap >= 2 ? Start(lap - 1) : -1.0;
+        if (ended >= 0 && endedFrom >= 0 && (d.clock - ended < 3.0 || out.finished)) {
+            out.current = ended - endedFrom;
+            out.justEnded = true;
+            out.lap = lap - 1;
+        }
+        // Against the best lap at the same gate of it.
+        if (bestLap > 0 && out.split > 0 && !out.justEnded) {
+            const size_t bestFrom = End(bestLap - 1) + 1;
+            const double mine = At(lapFrom + static_cast<size_t>(out.split) - 1), theirs = At(bestFrom + static_cast<size_t>(out.split) - 1);
+            if (mine >= 0 && theirs >= 0) {
+                out.haveGap = true;
+                out.gap = (mine - start) - (theirs - Start(bestLap));
+            }
+        }
+    }
+    held = out;
+    return true;
+}
+
 bool OwnPlace(int& place, int& of)
 {
     Data& d = D();
@@ -738,8 +811,9 @@ bool OwnPlace(int& place, int& of)
     static int heldPlace = 0, heldOf = 0;  // (busy counting: the last one)
     if (hold.owns_lock()) {
         heldPlace = heldOf = 0;
-        if (d.haveBoard && d.own >= 0 && static_cast<size_t>(d.own) < d.places.size()) {
-            heldPlace = d.places[static_cast<size_t>(d.own)];
+        const int who = Watched() >= 0 ? Watched() : d.own;
+        if (d.haveBoard && who >= 0 && static_cast<size_t>(who) < d.places.size()) {
+            heldPlace = d.places[static_cast<size_t>(who)];
             for (int p : d.places)
                 heldOf += p > 0 ? 1 : 0;
         }

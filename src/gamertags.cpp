@@ -24,6 +24,7 @@
 
 #include "log.h"
 #include "paths.h"
+#include "replayfeed.h"
 #include "standings.h"
 #include "tilled.h"
 
@@ -288,6 +289,7 @@ struct Shared {
     std::atomic<bool>   report{ false };  // F11: the report asked for
     std::string         track;            // the track of the recording being written now (under lock)
     std::atomic<unsigned> trackSerial{ 0 };  // one more each time another recording's track is told
+    std::atomic<bool>   watching{ false };     // not in the race read: a saved replay, or a race you came to watch
 };
 // (Never freed: the thread may still be going as the game closes.)
 Shared& TheShared()
@@ -878,7 +880,10 @@ void Work()
     Matcher& m = TheMatcher();
     m.Reset();
     m.Forget();
-    const std::wstring path = std::wstring(paths::PersonalFolder()) + L"demos\\default.mxdemo";
+    // The game's own recording - or, while you watch a saved replay, that file, as far as it has played
+    // (replayfeed.h): the standings and the tags follow it as they do a race being ridden.
+    const std::wstring livePath = std::wstring(paths::PersonalFolder()) + L"demos\\default.mxdemo";
+    std::wstring path = livePath;
     LiveFile file;
     std::vector<char> buffer(1 << 18);
     unsigned long long at = 0, identity = 0;
@@ -892,6 +897,16 @@ void Work()
     while (s.on || s.feed || standings::Wanted()) {
         const double now = Steady();
         const bool board = standings::Wanted();
+        const replayfeed::Source source = replayfeed::Step(now, s.worldSize);
+        if ((source.replay ? source.path : livePath) != path) {
+            path = source.replay ? source.path : livePath;
+            file.Close();
+            identity = 0;
+            at = 0;
+            caughtUp = live = false;
+            lookedAt = -1e9;
+            m.Reset();
+        }
         m.recording.keepFresh = s.feed || board;
         if (!m.recording.keepFresh)
             m.recording.fresh.clear();
@@ -912,8 +927,9 @@ void Work()
                 }
             }
         }
+        s.watching = source.replay || (live && m.recording.Ready() && m.recording.own < 0);
         if (file.IsOpen()) {
-            const unsigned long long size = file.Size();
+            const unsigned long long size = source.replay ? std::min(file.Size(), source.limit) : file.Size();
             if (size < at) {  // started over: a new race, another track
                 at = 0;
                 caughtUp = true;
@@ -1024,6 +1040,7 @@ void Work()
                              "the game's recording: %s, %llu bytes read of it, %s\n",
                         file.IsOpen() ? "open" : "not found", at, live ? "being written now" : "not being written");
                 m.Report(out, Steady() + s.clock, s.worldSize);
+                replayfeed::Report(out);
                 fclose(out);
                 Log("gamer tags: F11 report written to MXS_REMASTERED_tags.txt");
             }
@@ -1050,6 +1067,15 @@ static void KeepGoing()
         s.running = true;
         std::thread(Work).detach();
     }
+}
+
+bool Watching() { return TheShared().watching.load(); }
+
+int SlotOf(int i)
+{
+    if (i < 0 || i >= static_cast<int>(g_of.size()) || g_of[static_cast<size_t>(i)] < 0)
+        return -1;
+    return g_tracks[static_cast<size_t>(g_of[static_cast<size_t>(i)])].slot;
 }
 
 bool RecordedTrack(std::string& name, unsigned& serial)

@@ -9,6 +9,7 @@
 #include "log.h"
 #include "paths.h"
 #include "postfx.h"
+#include "replayfeed.h"
 #include "tilled.h"
 
 namespace mxcam {
@@ -70,6 +71,7 @@ void Poll(double now)
     if (end == std::string::npos)
         return;
     g_watch.size = from + end + 1;
+    replayfeed::NoteLog(text.substr(0, end + 1), now);  // (a saved replay's chat: which one is watched, and where)
     Handle(text.substr(0, end + 1));
 }
 

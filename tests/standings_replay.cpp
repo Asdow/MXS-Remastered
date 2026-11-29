@@ -77,6 +77,14 @@ int main(int argc, char** argv)
         standings::StatusText(b, status, sizeof status);
         printf("%srace clock %.1f s: %s, lap %d, %zu on the board, timer %.1f: [%s]\n", rows ? "\n" : "", t, have ? "a board" : "no board",
                b.lap, b.rows.size(), b.clock, status);
+        // (The leader's laps as the lap timer would show them, watching it.)
+        if (!b.rows.empty()) {
+            standings::RiderLap lap;
+            if (standings::LapOf(b.rows[0].slot, lap))
+                printf("  leader's lap timer: lap %d, %s %.2f, gate %d/%d, best %.2f, gap %s%.2f%s\n", lap.lap,
+                       lap.justEnded ? "ended in" : "so far", lap.current, lap.split, lap.gates, lap.best, lap.haveGap ? "" : "(none) ",
+                       lap.gap, lap.finished ? "  FINISHED" : "");
+        }
         for (size_t i = 0; rows && i < b.rows.size(); ++i)
             printf("  %2zu. #%-4s %-34s %s%.3f%s%s\n", i + 1, b.rows[i].number.c_str(), b.rows[i].name.substr(0, 34).c_str(), i ? "-" : " ",
                    b.rows[i].gap, b.rows[i].lapsDown ? " (laps down)" : "", b.rows[i].finished ? "  FINISHED" : "");

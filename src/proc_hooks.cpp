@@ -685,9 +685,30 @@ bool HasTranslation(const GLfloat* m)
 
 // The first person mod off with Controller look on: the look keys still turn the game's own
 // camera (camera::LookOnlyUpdate), and nothing else of the mod touches it.
-bool LookOnly(const Config& cfg) { return !cfg.enabled && cfg.controllerLook; }
+// The first person mod on, the game's camera switched to third person (riding: not a replay - the replay
+// camera has its own): the mod stands down - the game's chase camera untouched, as with the mod off (the
+// look keys still turn it) - and takes over again back in first person. (The user: "automatically disable
+// the first person mod ... when you switch to 3rd person".)
+bool StandsDown(const Config& cfg)
+{
+    // (Asked for every draw: worked out once a frame.)
+    static unsigned frame = ~0u;
+    static bool down = false;
+    if (frame != g_frameNumber) {
+        frame = g_frameNumber;
+        down = cfg.enabled && replay::Current() == replay::Mode::Off && postfx::ThirdPersonCamera();
+    }
+    static bool was = false;
+    if (down != was) {
+        was = down;
+        Log(down ? "camera: the game's camera is third person: the first person mod stands down (the game's camera as it is)"
+                 : "camera: first person again: the first person mod takes over");
+    }
+    return down;
+}
+bool LookOnly(const Config& cfg) { return (!cfg.enabled || StandsDown(cfg)) && cfg.controllerLook; }
 // Whether the frame's view may be corrected at all (the mod, or the look keys alone).
-bool Correcting(const Config& cfg) { return cfg.enabled || LookOnly(cfg); }
+bool Correcting(const Config& cfg) { return (cfg.enabled && !StandsDown(cfg)) || LookOnly(cfg); }
 
 // A rotation-only view drawn before the camera is known this frame: if it is the closest yet to
 // the last camera rotation (the sky), preview this frame's orientation from it. Anything further

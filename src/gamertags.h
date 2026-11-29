@@ -46,6 +46,12 @@ struct Tag {
     int         slot;  // which of the recording's riders (standings::Places), -1 not known
 };
 Tag Of(int i);
+// Which of the recording's riders riders[i] in the last Frame is (-1 not known) - yours too.
+int SlotOf(int i);
+
+// Watching: a saved replay, or a race you came to watch (you're not in its recording) - the rider the camera
+// follows is then "yours" to the standings and the lap timer (postfx.cpp picks it).
+bool Watching();
 
 // For tests: the recorded file's bytes as they're written, and the matching, without the thread.
 void TestStart(double worldSize);

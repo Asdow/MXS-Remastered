@@ -31,6 +31,9 @@ const wchar_t* PersonalFolder() { return g_personal.c_str(); }
 namespace tilled {  // (gamelog.cpp tells tilled dirt of a new track: not here)
 void NewTrack() {}
 }  // namespace tilled
+namespace replayfeed {  // (gamelog.cpp hands the game's log on to the replays' finder: not here)
+void NoteLog(const std::string&, double) {}
+}  // namespace replayfeed
 namespace postfx {
 static int g_marksCleared = 0;  // (the tire marks told to start over: gamelog.cpp)
 void MarksNewTrack() { ++g_marksCleared; }

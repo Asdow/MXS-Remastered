@@ -5476,6 +5476,28 @@ void LapTimerFrame(HWND window, double now)
 
     // What it says.
     laptimer::Display d = laptimer::Current(now);
+    // Watching (a saved replay, a race you're not in): the laps of the rider the camera follows, as the
+    // standings counted them from the recording - its lap, this lap so far, its gate, its best, how it's
+    // doing against it - not your bike's (there's none: the lap timer had taken another rider's for it).
+    if (gamertags::Watching() && standings::Watched() >= 0) {
+        standings::RiderLap r;
+        if (standings::LapOf(standings::Watched(), r)) {
+            laptimer::Display w;
+            w.track = d.track;
+            w.trackName = d.trackName;
+            w.lap = r.lap;
+            w.current = r.current;
+            w.split = r.split;
+            w.gates = r.gates;
+            w.best = r.best;
+            w.haveGap = r.haveGap;
+            w.gap = r.gap;
+            w.predicted = r.best >= 0 && r.haveGap ? r.best + r.gap : -1.0;
+            w.finished = r.justEnded;
+            w.valid = true;
+            d = w;
+        }
+    }
     // (For tests: MXCAM_TEST_LAP_SHOW=missed|invalid - the panel showing lap 4 with a gate missed, running
     // or just ended over the finish line, whatever is timed.)
     static const int testShow = [] {

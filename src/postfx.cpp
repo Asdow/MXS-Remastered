@@ -40,6 +40,7 @@
 #include "config.h"
 #include "dab.h"
 #include "gamertags.h"
+#include "replayfeed.h"
 #include "standings.h"
 #include "hooks.h"
 #include "lobby_wheels.h"
@@ -8417,6 +8418,48 @@ void UploadTilled(int unit)
 }
 
 // ---- Gamer tags (Config::gamerTags, gamertags.h) --------------------------------------------------
+// Watching: the rider the camera follows (the recording's slot, to standings::SetWatched). A chase or helmet
+// camera: the nearest rider in front of it (within 9 m); a trackside (TV) camera: the one it's aimed at -
+// nearest the middle of the view. Another one only once it has been for 0.6 s (a rider passing close by
+// the chase camera, or crossing the view, isn't taken).
+void PickWatched(const std::vector<std::array<float, 3>>& riders, double now)
+{
+    static int current = -1, pending = -1;
+    static double pendingSince = 0;
+    const double u = g_unitsPerMetre;
+    int nearIndex = -1, aimedIndex = -1;
+    double nearest = 9.0 * u, straightest = 25.0;
+    for (size_t i = 0; i < riders.size(); ++i) {
+        const Vec3 eye = TransformPoint(g_frame.raw, Vec3{ riders[i][0], riders[i][1], riders[i][2] });
+        const double distance = Length(eye);
+        const double off = distance > 1e-6 ? std::acos(Clamp(-eye.z / distance, -1.0, 1.0)) * 180.0 / 3.14159265358979 : 0.0;
+        if (distance < nearest && (off < 50.0 || distance < 1.5 * u)) {
+            nearest = distance;
+            nearIndex = static_cast<int>(i);
+        }
+        if (distance < 200.0 * u && off < straightest) {
+            straightest = off;
+            aimedIndex = static_cast<int>(i);
+        }
+    }
+    const int pick = nearIndex >= 0 ? nearIndex : aimedIndex;
+    const int slot = pick >= 0 ? gamertags::SlotOf(pick) : -1;
+    if (slot >= 0 && slot != current) {
+        if (current < 0) {
+            current = slot;
+        } else if (slot != pending) {
+            pending = slot;
+            pendingSince = now;
+        } else if (now - pendingSince >= 0.6) {
+            current = slot;
+            pending = -1;
+        }
+    } else if (slot == current) {
+        pending = -1;
+    }
+    standings::SetWatched(current);
+}
+
 // The riders drawn this frame, and the names of those known over their heads: onto the window, hidden by
 // what's in front of them (its depth). stateSaved: the game's state is put back by the caller, but for the depth test's function
 // (depthFunc: what the game has - asked with the rest, before the effects draw: asked after, the driver
@@ -8425,7 +8468,10 @@ void GamerTagsNow(int w, int h, bool stateSaved, GLint depthFunc = 0)
 {
     const Config& cfg = GetConfig();
     TilledFrame();  // (here too: once a frame, shaders or not)
-    if (!cfg.gamerTags) {
+    // (The riders drawn are wanted with the tags off too, while the standings are: where a saved replay is,
+    // replayfeed.h.)
+    const bool board = cfg.standings || cfg.lapTimer;
+    if (!cfg.gamerTags && !board) {
         gamertags::Frame(0.0, false, nullptr, nullptr, 0, -1);
         return;
     }
@@ -8462,10 +8508,27 @@ void GamerTagsNow(int w, int h, bool stateSaved, GLint depthFunc = 0)
         riders.push_back({ static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z) });
         skins.push_back(r.texture);
     }
+    replayfeed::NoteDrawn(reinterpret_cast<const float(*)[3]>(riders.data()), static_cast<int>(riders.size()), 0.0);
+    // Watching (a saved replay, a race you're not in): the riders drawn are told apart with the tags off too
+    // - which one the camera follows is "yours" to the standings and the lap timer - and none is yours to
+    // the tags (the one followed gets its name).
+    const bool watching = gamertags::Watching();
+    if (!cfg.gamerTags && !(watching && board)) {
+        gamertags::Frame(0.0, false, nullptr, nullptr, 0, -1);
+        standings::SetWatched(-1);
+        return;
+    }
     static double before = -1;
     const double dt = before >= 0 ? Clamp(now - before, 0.0, 0.1) : 0.0;
     before = now;
-    gamertags::Frame(now, true, reinterpret_cast<const float(*)[3]>(riders.data()), skins.data(), static_cast<int>(riders.size()), own);
+    gamertags::Frame(now, true, reinterpret_cast<const float(*)[3]>(riders.data()), skins.data(), static_cast<int>(riders.size()),
+                     watching ? -1 : own);
+    if (watching)
+        PickWatched(riders, now);
+    else
+        standings::SetWatched(-1);
+    if (!cfg.gamerTags)
+        return;
 
     const float* proj = g_haveProjCamera ? g_projCamera : (g_haveProjOther ? g_projOther : nullptr);
     if (!proj)
@@ -9581,6 +9644,11 @@ void NoteRiderPartCast(bool piece)
     (piece ? g_riderPieceCast : g_riderPartCast) = true;
 }
 
+bool ThirdPersonCamera()
+{
+    return g_thirdPerson && g_riderTime > 0 && Seconds() - g_riderTime < 0.5;
+}
+
 bool OwnRiderForLook(double inEye[3])
 {
     // (Seen in the last frame drawn: after a pause or a menu in between it isn't trusted.)
@@ -9947,7 +10015,7 @@ void FrameEnd(bool apply)
     g_seeRedrawn = g_seeCalls = g_seeFlushes = 0;
     g_seeRedrawMs = 0;
     // The dab indicator's rider, when the effects didn't look for it this frame (shaders off).
-    if ((cfg.dabIndicator || cfg.brakeSqueal > 0.0 || cfg.controllerLook) && g_frame.haveView && !g_riderThisFrame &&
+    if ((cfg.dabIndicator || cfg.brakeSqueal > 0.0 || cfg.controllerLook || cfg.enabled) && g_frame.haveView && !g_riderThisFrame &&
         LoadGL()) {
         const double now = Seconds();
         const double dt = g_riderTime > 0 ? Clamp(now - g_riderTime, 1.0 / 1000.0, 0.25) : 1.0 / 60.0;

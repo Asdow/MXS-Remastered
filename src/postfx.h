@@ -155,6 +155,9 @@ bool GetOwnBikeFrame(OwnBikeFrame& out);
 // rider and bike in that frame's raw camera eye space (the chase camera follows you, so it holds
 // for this frame's camera too).
 bool OwnRiderForLook(double inEye[3]);
+// Whether the game's camera is a third person one (metres from your rider, not in its head: FindOwnRider,
+// with some hysteresis), as last seen - within the last half second (false: first person, or not known).
+bool ThirdPersonCamera();
 
 // The game drew wheel i's own draw call (kept while it was yours) near your rider this frame: no
 // stand-in tire goes in the shadow map beside it (0 rear, 1 front).
