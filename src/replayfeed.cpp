@@ -113,7 +113,7 @@ size_t Header(std::ifstream& in, int& riders, std::string& track)
 // Its chat lines and their ticks (records' heads read, the rest skipped).
 void ReadChat(Demo& d)
 {
-    std::ifstream in(d.path, std::ios::binary);
+    std::ifstream in(std::filesystem::path(d.path), std::ios::binary);  // (a path: GCC's library opens no wide string)
     d.chat.clear();
     if (!in || !Header(in, d.riders, d.track))
         return;
@@ -196,7 +196,7 @@ Playing g_play;
 
 bool Load(Playing& p, const std::wstring& path)
 {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
     int riders = 0;
     std::string track;
     const size_t start = in ? Header(in, riders, track) : 0;
