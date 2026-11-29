@@ -28,6 +28,9 @@ const wchar_t* GameFolder() { return g_folder.c_str(); }
 static std::wstring g_personal;
 const wchar_t* PersonalFolder() { return g_personal.c_str(); }
 }  // namespace paths
+namespace tilled {  // (gamelog.cpp tells tilled dirt of a new track: not here)
+void NewTrack() {}
+}  // namespace tilled
 namespace postfx {
 static int g_marksCleared = 0;  // (the tire marks told to start over: gamelog.cpp)
 void MarksNewTrack() { ++g_marksCleared; }
@@ -450,10 +453,12 @@ int main(int argc, char** argv)
         // (Then again through each gate near its end - 85% of the way out from its middle, each side in
         // turn - where riding through gates was missed when the file's width was taken end to end.)
         for (const double out : { 0.0, 0.85 }) {
-        int timed = 0, notTold = 0, missedShown = 0;
+        int timed = 0, notTold = 0, missedShown = 0, straight = 0;
         for (const auto& t : tracks) {
-            if (t.normal.front() != t.normal.back())
+            if (t.normal.front() != t.normal.back()) {
+                ++straight;
                 continue;  // (a straight run, not a loop: Straight Rhythm)
+            }
             laptimer::g_tracks.clear();
             laptimer::g_tracks.push_back(t);
             laptimer::SetTerrain(t.spacing);  // (as the game sends it: the track's own heightmap)
@@ -467,8 +472,15 @@ int main(int argc, char** argv)
                     const double lv = std::sqrt(g.dx * g.dx + g.dz * g.dz);
                     const double side = (i % 2 ? 1.0 : -1.0) * out;  // (along its line: -g.dz, g.dx, as long as it reaches)
                     const double mx = g.cx - g.dz * side, mz = g.cz + g.dx * side;
-                    path.push_back({ mx - 6.0 * g.dx / lv, mz - 6.0 * g.dz / lv });
-                    path.push_back({ mx + 2.0 * g.dx / lv, mz + 2.0 * g.dz / lv });
+                    // (The way the lap goes past it - from the checkpoint before to the one after - not
+                    // the way it faces: Arlington's laps ride back over the start straight's first gate,
+                    // and riding it the way it faces, the test never saw it missed every lap.)
+                    const size_t n = t.normal.size() - 1;  // (the lap's first and last are the same line)
+                    const laptimer::Gate& before = t.gates[static_cast<size_t>(t.normal[(i + n - 1) % n])];
+                    const laptimer::Gate& after = t.gates[static_cast<size_t>(t.normal[(i + 1) % n])];
+                    const double way = (after.cx - before.cx) * g.dx + (after.cz - before.cz) * g.dz < 0 ? -1.0 : 1.0;
+                    path.push_back({ mx - way * 6.0 * g.dx / lv, mz - way * 6.0 * g.dz / lv });
+                    path.push_back({ mx + way * 2.0 * g.dx / lv, mz + way * 2.0 * g.dz / lv });
                 }
             double now = 0;
             int laps = 0;
@@ -497,9 +509,10 @@ int main(int argc, char** argv)
                 printf("      %s: %d whole laps timed (track %s)\n", t.name.c_str(), laps, laptimer::g_t.track < 0 ? "not told" : "told");
         }
         printf("    %d tracks ridden round%s: %d with 2 whole laps timed, %d never told; %d frames showing a gate missed\n",
-               static_cast<int>(tracks.size()), out > 0 ? " through each gate 85% out from its middle" : "", timed, notTold, missedShown);
-        Check(timed >= static_cast<int>(tracks.size()) - 3, out > 0 ? "riding through each gate near its end, whole laps are timed"
-                                                                    : "riding round each of the game folder's tracks, whole laps are timed");
+               static_cast<int>(tracks.size()) - straight, out > 0 ? " through each gate 85% out from its middle" : "", timed, notTold, missedShown);
+        // (Straight runs aren't ridden round: not counted.)
+        Check(timed >= static_cast<int>(tracks.size()) - straight - 3, out > 0 ? "riding through each gate near its end, whole laps are timed"
+                                                                               : "riding round each of the game folder's tracks, whole laps are timed");
         }
     }
 

@@ -236,9 +236,16 @@ GLuint g_boundTextures[16] = {};             // GL_TEXTURE_2D binding per unit
 bool   g_depthWrites = true;                 // glDepthMask, as the game left it
 bool   g_blending = false;                   // GL_BLEND, as the game left it
 bool   g_adding = false;                     // glBlendFunc's destination GL_ONE, as the game left it (glows)
-// The see-through haze's pictures, by program and texture (see kHugeSeeMetres).
+// The see-through haze's pieces once taken for haze, by texture, program and index count (see
+// kHugeSeeMetres): those keep being taken for it down to half the size.
 std::unordered_set<unsigned long long> g_hazeTextures;
-unsigned long long HazeKey(GLuint program, GLuint texture) { return static_cast<unsigned long long>(program) << 32 | texture; }
+// The see-through draws' pictures read once (SoftPicture): 1 soft all over (haze, smoke), 2 with solid parts.
+std::unordered_map<GLuint, int> g_pictureKinds;
+unsigned long long HazeKey(GLuint program, GLuint texture, int count)
+{
+    return static_cast<unsigned long long>(texture) << 32 | (static_cast<unsigned long long>(program) & 0xFFFFu) << 16 |
+           (static_cast<unsigned long long>(count) & 0xFFFFu);
+}
 std::unordered_map<GLuint, std::vector<GLuint>> g_vaoArrayBuffers;  // vertex arrays -> their buffers
 struct BufferUpdates { unsigned lastFrame = 0; int frames = 0; };
 struct AttribPointer { GLuint buffer = 0; GLint size = 0; GLenum type = 0; GLsizei stride = 0; uintptr_t offset = 0; };
@@ -2037,9 +2044,11 @@ void ReadHeightsForTilled()
     getImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, heights.data());
     real_glActiveTexture(kTexture0Unit + g_activeUnit);
     const auto range = std::minmax_element(heights.begin(), heights.end());
-    tilled::SetHeights(width, *range.first, *range.second);
+    const float low = *range.first, high = *range.second;
+    tilled::SetHeightField(heights, static_cast<int>(width), static_cast<int>(height));
+    tilled::SetHeights(width, low, high);
     Log("tilled dirt: the game's heightmap: %d x %d, %.4f..%.4f", static_cast<int>(width), static_cast<int>(height),
-        static_cast<double>(*range.first), static_cast<double>(*range.second));
+        static_cast<double>(low), static_cast<double>(high));
 }
 
 // The game is done with the terrain program: the map learns from its patches, and in a 3rd
@@ -6471,11 +6480,14 @@ void NoteBlendFunc(bool adding)
 
 void NoteTexturesDeleted(int n, const unsigned int* textures)
 {
+    if (textures && !g_pictureKinds.empty())
+        for (int i = 0; i < n; ++i)
+            g_pictureKinds.erase(textures[i]);
     if (g_hazeTextures.empty() || !textures)
         return;
     for (int i = 0; i < n; ++i)
         for (auto it = g_hazeTextures.begin(); it != g_hazeTextures.end();)
-            it = static_cast<GLuint>(*it & 0xFFFFFFFFu) == textures[i] ? g_hazeTextures.erase(it) : std::next(it);
+            it = static_cast<GLuint>(*it >> 32) == textures[i] ? g_hazeTextures.erase(it) : std::next(it);
 }
 
 void NoteDepthMask(bool on)
@@ -6849,12 +6861,18 @@ void FlushShadowCasters()
 // (50 m at first: the crowd within it, drawn again in four goes a frame, still cost ~14 fps at a track's
 // stands - the user: "get rid of the depth treatment for all spectator crowd".)
 constexpr double kFarSeeMetres = 15.0, kShortSeeMetres = 3.0;
-// One wider than any tree (over kHugeSeeMetres along any side): a supercross stadium's haze - a sheet across
-// the whole arena, a grey ~7% over everything behind it - or a light's glow, not a thing standing in front:
-// not drawn again, so the ground behind keeps its look under it. (Drawn again, the dirt behind it was moved
-// 2 to 10 steps by the haze, across the "seen through" line here and there: the game's own ground showed
-// through in blotches - the user's "glitch".) A floor's decal that big is the ground's look anyway.
-constexpr double kHugeSeeMetres = 45.0;
+// (Only with more of them than this in a frame: a crowd. A few are drawn again.)
+constexpr int kCrowdDraws = 64;
+// One with a triangle bigger than any tree's (over kHugeSeeMetres along a side): a supercross stadium's
+// haze - a sheet across the whole arena, a grey ~7% over everything behind it; a layer of it lying over the
+// floor - or a light's glow, not a thing standing in front: not drawn again, so the ground behind keeps its
+// look under it. (Drawn again, the dirt behind it was moved 2 to 10 steps by the haze, across the "seen
+// through" line here and there: the game's own ground showed through in blotches - the user's "glitch".)
+// A triangle's size, not the draw's: a track's trees are drawn many to a draw, its box hundreds of metres
+// across - taken for haze, the trees went invisible (the ground's look over them). Once a piece of haze,
+// the same piece (texture, program, indices) down to half the size: pieces drawn afresh each frame at
+// changing sizes flickered across the line.
+constexpr double kHugeSeeMetres = 40.0;
 // The haze's pictures (its program and texture, once one of its draws is over kHugeSeeMetres): every draw
 // of them is haze, whatever its size. (The game draws the haze afresh each frame in pieces of changing
 // size: a piece under the size some frames was drawn again, and the ground behind it flickered between
@@ -6866,6 +6884,7 @@ constexpr double kHugeSeeMetres = 45.0;
 enum SeeWhy { kSeeOff, kSeeNoCopy, kSeeNoIndices, kSeeOutside, kSeeNoView, kSeeNear, kSeeTall, kSeeLeftOut, kSeeHuge, kSeeWhys };
 struct SeeStats {
     int why[kSeeWhys] = {}, remembered = 0, measured = 0, tall[3] = {};
+    int farShort = 0;  // small and far off (kFarSeeMetres): left out only when the frame before had over kCrowdDraws
     long long indices = 0;  // (of the tall ones, in all)
 };
 SeeStats g_seeStats, g_seeStatsLast;
@@ -6884,8 +6903,6 @@ bool FarAndShortSeeThrough(const DrawCall& draw, const GLfloat m[16])
     static const bool off = GetEnvironmentVariableA("MXCAM_TEST_NO_FAR_SEE", nullptr, 0) > 0;
     if (off || draw.count <= 0 || draw.count > 65536)
         return NoteSee(kSeeOff), false;
-    if (!g_hazeTextures.empty() && g_boundTextures[0] != 0 && g_hazeTextures.count(HazeKey(g_program, g_boundTextures[0])))
-        return NoteSee(kSeeHuge), true;
     // (Asked for every see-through draw - a crowd's thousands a frame, all from the same program and
     // vertex array: what's looked up for those is kept while they stay the same, and the view's once a
     // frame. Looked up afresh for each, this cost about as much as it saved.)
@@ -6989,6 +7006,7 @@ bool FarAndShortSeeThrough(const DrawCall& draw, const GLfloat m[16])
         GLuint program = 0, vao = 0, buffer = 0, texture = 0;
         DrawCall draw;
         float first[3] = {}, lo[3] = {}, hi[3] = {};
+        float triangle[3] = {};  // its biggest triangle's size along each of its own axes
     };
     static std::unordered_map<unsigned long long, Remembered> remembered;
     static const bool noMemo = GetEnvironmentVariableA("MXCAM_TEST_NO_SEE_MEMO", nullptr, 0) > 0;
@@ -7001,7 +7019,7 @@ bool FarAndShortSeeThrough(const DrawCall& draw, const GLfloat m[16])
     Mix(static_cast<unsigned long long>(draw.kind) << 32 | draw.mode);
     Mix(static_cast<unsigned long long>(static_cast<unsigned>(draw.count)) << 32 | static_cast<unsigned>(draw.first));
     Mix(reinterpret_cast<uintptr_t>(draw.indices));
-    float lo[3], hi[3];
+    float lo[3], hi[3], triangle[3] = { 0, 0, 0 };
     const auto known = noMemo ? remembered.end() : remembered.find(key);
     if (known != remembered.end() && known->second.program == g_program && known->second.vao == g_vao &&
         known->second.buffer == a.buffer && known->second.texture == g_boundTextures[0] && known->second.draw.kind == draw.kind &&
@@ -7009,11 +7027,21 @@ bool FarAndShortSeeThrough(const DrawCall& draw, const GLfloat m[16])
         known->second.draw.indices == draw.indices && std::memcmp(known->second.first, first, sizeof first) == 0) {
         std::copy(known->second.lo, known->second.lo + 3, lo);
         std::copy(known->second.hi, known->second.hi + 3, hi);
+        std::copy(known->second.triangle, known->second.triangle + 3, triangle);
         ++g_seeStats.remembered;
     } else {
         ++g_seeStats.measured;
         std::copy(first, first + 3, lo);
         std::copy(first, first + 3, hi);
+        // (Its triangles: in threes; a strip's or a fan's from the ones before.)
+        float corner[3][3];
+        const auto Triangle = [&](const float* x, const float* y, const float* z) {
+            for (int k = 0; k < 3; ++k)
+                triangle[k] = std::fmax(triangle[k], std::fmax(x[k], std::fmax(y[k], z[k])) - std::fmin(x[k], std::fmin(y[k], z[k])));
+        };
+        std::copy(first, first + 3, corner[0]);
+        float fan[3];
+        std::copy(first, first + 3, fan);
         for (int i = 1; i < draw.count; ++i) {
             float p[3];
             if (!VertexAt(IndexAt(i), p))
@@ -7021,6 +7049,19 @@ bool FarAndShortSeeThrough(const DrawCall& draw, const GLfloat m[16])
             for (int k = 0; k < 3; ++k) {
                 lo[k] = std::fmin(lo[k], p[k]);
                 hi[k] = std::fmax(hi[k], p[k]);
+            }
+            if (draw.mode == GL_TRIANGLE_STRIP) {
+                if (i >= 2)
+                    Triangle(corner[(i - 2) % 3], corner[(i - 1) % 3], p);
+                std::copy(p, p + 3, corner[i % 3]);
+            } else if (draw.mode == GL_TRIANGLE_FAN) {
+                if (i >= 2)
+                    Triangle(fan, corner[(i - 1) % 3], p);
+                std::copy(p, p + 3, corner[i % 3]);
+            } else {
+                std::copy(p, p + 3, corner[i % 3]);
+                if (i % 3 == 2)
+                    Triangle(corner[0], corner[1], corner[2]);
             }
         }
         if (!noMemo) {
@@ -7035,6 +7076,7 @@ bool FarAndShortSeeThrough(const DrawCall& draw, const GLfloat m[16])
             std::copy(first, first + 3, r.first);
             std::copy(lo, lo + 3, r.lo);
             std::copy(hi, hi + 3, r.hi);
+            std::copy(triangle, triangle + 3, r.triangle);
         }
     }
     // Its box in eye space (as TooBigToCast), then how far off at its nearest and how tall along the
@@ -7083,19 +7125,22 @@ bool FarAndShortSeeThrough(const DrawCall& draw, const GLfloat m[16])
     const double u = 3.2808;  // (game units: feet)
     const double away = kFarSeeMetres * u * view.scale, shortest = kShortSeeMetres * u * view.scale;
     {
-        double widest = 0.0;
+        double biggest = 0.0;
         for (int k = 0; k < 3; ++k) {
             const double axis = std::sqrt(double(m[4 * k]) * m[4 * k] + double(m[4 * k + 1]) * m[4 * k + 1] + double(m[4 * k + 2]) * m[4 * k + 2]);
-            widest = std::fmax(widest, axis * (static_cast<double>(hi[k]) - lo[k]));
+            biggest = std::fmax(biggest, axis * triangle[k]);
         }
-        if (widest >= kHugeSeeMetres * u * view.scale) {
-            if (g_boundTextures[0] != 0 && g_hazeTextures.size() < 256)
-                g_hazeTextures.insert(HazeKey(g_program, g_boundTextures[0]));
+        const unsigned long long piece = HazeKey(g_program, g_boundTextures[0], draw.count);
+        const bool knownHaze = !g_hazeTextures.empty() && g_hazeTextures.count(piece) != 0;
+        if (biggest >= (knownHaze ? 0.5 : 1.0) * kHugeSeeMetres * u * view.scale) {
+            if (!knownHaze && g_boundTextures[0] != 0 && g_hazeTextures.size() < 1024)
+                g_hazeTextures.insert(piece);
             static int told = 0;
-            if (told < 6) {
+            if (told < 12 && !knownHaze) {
                 ++told;
-                Log("postfx: a see-through draw %.0f m across, %.0f m tall (program %u, %d indices): haze or a glow, not drawn again - "
-                    "the ground behind it keeps its look", widest / (u * view.scale), tall / (u * view.scale), g_program, draw.count);
+                Log("postfx: a see-through draw with a triangle %.0f m across (all of it %.0f m tall; program %u, texture %u, %d indices): "
+                    "haze or a glow, not drawn again - the ground behind it keeps its look", biggest / (u * view.scale),
+                    tall / (u * view.scale), g_program, g_boundTextures[0], draw.count);
             }
             return NoteSee(kSeeHuge), true;
         }
@@ -7109,13 +7154,101 @@ bool FarAndShortSeeThrough(const DrawCall& draw, const GLfloat m[16])
     }
     if (d2 <= away * away)
         return NoteSee(kSeeNear), false;
+    // (Left out for a crowd's thousands; a few - a supercross track's flaggers and cameramen, ~16 pictures -
+    // drawn again: left out, the ground's look went over them till you were near - see-through.)
+    ++g_seeStats.farShort;
+    if (g_seeStatsLast.farShort <= kCrowdDraws)
+        return NoteSee(kSeeNear), false;
     return NoteSee(kSeeLeftOut), true;
+}
+
+// Whether the see-through draw about to be made is haze or smoke by its picture (unit 0's texture): soft
+// all over - no part of it nearly solid, little of it at all - read once a texture, from a copy 64 texels
+// across at most (its smaller copies; the first time it's drawn: well under a millisecond, once). A
+// tree's, a person's, a fence's picture has solid parts, however see-through its edges. (A stadium's low
+// fog, in pieces smaller than kHugeSeeMetres, drifting over the tuff blocks: its pieces taken for things
+// standing in front, the blocks' tops flickered between the ground's look and the game's.)
+bool SoftPicture()
+{
+    const GLuint texture = g_boundTextures[0];
+    if (texture == 0 || !real_glActiveTexture)
+        return false;
+    const auto known = g_pictureKinds.find(texture);
+    if (known != g_pictureKinds.end())
+        return known->second == 1;
+    if (g_pictureKinds.size() > 4096)
+        g_pictureKinds.clear();
+    int& kind = g_pictureKinds[texture];
+    kind = 2;  // (not readable: as before)
+    using PFN_GetTexLevelParameteriv = void(APIENTRY*)(GLenum, GLint, GLenum, GLint*);
+    using PFN_GetTexImage = void(APIENTRY*)(GLenum, GLint, GLenum, GLenum, void*);
+    using PFN_BindBuffer = void(APIENTRY*)(GLenum, GLuint);
+    static const auto getLevel = reinterpret_cast<PFN_GetTexLevelParameteriv>(GetRealGLFunction("glGetTexLevelParameteriv"));
+    static const auto getImage = reinterpret_cast<PFN_GetTexImage>(GetRealGLFunction("glGetTexImage"));
+    static const auto bindBuffer = reinterpret_cast<PFN_BindBuffer>(GetRealGLFunction("glBindBuffer"));
+    if (!real_glGetIntegerv)
+        real_glGetIntegerv = reinterpret_cast<PFN_GetIntegerv>(GetRealGLFunction("glGetIntegerv"));
+    if (!getLevel || !getImage || !bindBuffer || !real_glGetIntegerv)
+        return false;
+    if (g_activeUnit != 0)
+        real_glActiveTexture(kTexture0Unit);
+    // (Its smallest copy at least 16 across, up to 64: soft edges stay soft, a leaf's core stays solid.)
+    GLint level = 0, width = 0, height = 0;
+    for (GLint l = 0; l < 16; ++l) {
+        GLint w = 0, h = 0;
+        getLevel(GL_TEXTURE_2D, l, GL_TEXTURE_WIDTH, &w);
+        getLevel(GL_TEXTURE_2D, l, GL_TEXTURE_HEIGHT, &h);
+        if (w <= 0 || h <= 0)
+            break;
+        level = l;
+        width = w;
+        height = h;
+        if (w <= 64 && h <= 64)
+            break;
+        if (std::min(w, h) <= 16)
+            break;
+    }
+    if (width > 0 && height > 0 && static_cast<long long>(width) * height <= 256ll * 256ll) {
+        constexpr GLenum kPackBufferBinding = 0x88ED, kPackBuffer = 0x88EB, kPackAlignment = 0x0D05;
+        GLint pack = 0, alignment = 4;
+        real_glGetIntegerv(kPackBufferBinding, &pack);
+        real_glGetIntegerv(kPackAlignment, &alignment);
+        if (pack)
+            bindBuffer(kPackBuffer, 0);
+        std::vector<unsigned char> rgba(static_cast<size_t>(width) * height * 4);
+        getImage(GL_TEXTURE_2D, level, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        if (pack)
+            bindBuffer(kPackBuffer, static_cast<GLuint>(pack));
+        int most = 0;
+        long long sum = 0;
+        for (size_t i = 3; i < rgba.size(); i += 4) {
+            most = std::max(most, static_cast<int>(rgba[i]));
+            sum += rgba[i];
+        }
+        const double mean = static_cast<double>(sum) / (static_cast<double>(width) * height);
+        kind = most < 0.8 * 255 && mean < 0.4 * 255 ? 1 : 2;
+        static int told = 0;
+        if (told < 16 && kind == 1) {
+            ++told;
+            Log("postfx: see-through picture %u (%d x %d, its copy %d): soft all over (alpha at most %d, on average %.0f): haze or smoke, "
+                "the ground behind it keeps its look", texture, static_cast<int>(width << level), static_cast<int>(height << level),
+                static_cast<int>(level), most, mean);
+        }
+    }
+    if (g_activeUnit != 0)
+        real_glActiveTexture(kTexture0Unit + g_activeUnit);
+    return kind == 1;
 }
 
 void KeepSeeThrough(const DrawCall& draw)
 {
     if (g_seeThroughDraws.size() >= 4096) {
         DumpCall("v (the next draw) see-through: NOT kept for its own depth (4096 already)");
+        return;
+    }
+    if (SoftPicture()) {
+        DumpCall("v (the next draw) see-through: NOT kept for its own depth (its picture soft all over: haze or smoke)");
+        NoteSee(kSeeHuge);
         return;
     }
     const auto mv = g_programModelview.find(g_program);
@@ -7250,10 +7383,12 @@ void LogSeeThroughNeighbours()
         Log("postfx: F11 see-through, the last whole frame: left out (small, not right beside you) %d; drawn again: right beside "
             "you %d, too tall %d (to 6 m %d, to 15 m %d, taller %d; %lld indices in all), not measurable %d (not streamed or "
             "nothing handed over %d, its indices %d, outside what was handed over %d, the view %d, too many indices %d); sizes "
-            "remembered %d, measured %d; left out as haze or a glow (over 45 m across) %d",
+            "remembered %d, measured %d; left out as haze or a glow (a triangle over 40 m, or a picture soft all over) %d; small and "
+            "far off this frame %d (left out only over 64)",
             w.why[kSeeLeftOut], w.why[kSeeNear], w.why[kSeeTall], w.tall[0], w.tall[1], w.tall[2], w.indices,
             w.why[kSeeNoCopy] + w.why[kSeeNoIndices] + w.why[kSeeOutside] + w.why[kSeeNoView] + w.why[kSeeOff], w.why[kSeeNoCopy],
-            w.why[kSeeNoIndices], w.why[kSeeOutside], w.why[kSeeNoView], w.why[kSeeOff], w.remembered, w.measured, w.why[kSeeHuge]);
+            w.why[kSeeNoIndices], w.why[kSeeOutside], w.why[kSeeNoView], w.why[kSeeOff], w.remembered, w.measured, w.why[kSeeHuge],
+            w.farShort);
     }
     // The uniforms that differed, by name (asked of GL: only in an F11 frame).
     using PFN_GetActiveUniform = void(APIENTRY*)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, char*);

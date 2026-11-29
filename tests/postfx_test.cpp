@@ -20,6 +20,13 @@
 //               in that variable), its bolt white-hot against the sky and its flash lighting the clouds
 //     shadows   screen-space sun shadows only: the object shades the ground beside it
 //     offscreen shadow maps: a tower behind the camera shades the ground in view
+//     fewfar      crowdfar with only 16 of its people, all far off (a supercross track's flaggers and
+//               cameramen): drawn again for their depth (a crowd's thousands aren't)
+//     softhaze    treeghost with the block's picture soft all over (alpha a quarter): taken for haze
+//     hazesheet   treebatch with the second block a sheet 300 units across standing behind (a supercross
+//               stadium's haze): taken for haze, not drawn again for its depth
+//     treebatch   treestream with a second block 400 units off in the same draw (a track's trees drawn many
+//               to a draw, its box hundreds of metres across): still told apart (it was once taken for haze)
 //     treestream  treeghost with the block's geometry written afresh every frame (a tree's billboards):
 //               still told apart from the ground
 //     decal     the same with flat see-through decals on the dirt, after the dust: the one in the
@@ -355,7 +362,7 @@ int main(int argc, char** argv)
         settings = base.replace(base.find("DirtDetail=0"), 12, "DirtDetail=1\nUltraGraphics=1");
     else if (mode == "night")
         settings = base.replace(base.find("TimeOfDay=-1"), 12, "TimeOfDay=0");
-    else if (mode == "treeghost" || mode == "treestream")  // a grey "trunk" drawn without depth on the dirt: no dirt, AO or shadow through it
+    else if (mode == "treeghost" || mode == "treestream" || mode == "treebatch" || mode == "hazesheet" || mode == "softhaze")  // a grey "trunk" drawn without depth on the dirt: no dirt, AO or shadow through it
         settings = base.replace(base.find("DirtDetail=0"), 12, "DirtDetail=1\nUltraGraphics=1")
                        .replace(base.find("Shadows=0") + 4, 9, "Shadows=1\nShadowMap=1");
     else if (mode == "treefog")  // rain: a tall grey "tree" drawn without depth, in front of the near ground, the far
@@ -369,7 +376,8 @@ int main(int argc, char** argv)
         settings = base + "[Weather]\nSnow=1\nSnowfall=0\nWind=0\nSnowSound=0\nSnowTires=0\n" +
                    (getenv("MXCAM_TEST_SNOW_AMOUNT") ? "SnowAmount=" + std::string(getenv("MXCAM_TEST_SNOW_AMOUNT")) + "\n"
                                                      : std::string());
-    else if (mode == "crowd" || mode == "crowdstream" || mode == "crowdperf" || mode == "crowdtex" || mode == "crowdtexperf" || mode == "crowdfar")  // a crowd at dusk (its haze goes by its own distance)
+    else if (mode == "crowd" || mode == "crowdstream" || mode == "crowdperf" || mode == "crowdtex" || mode == "crowdtexperf" || mode == "crowdfar" ||
+             mode == "fewfar")  // a crowd at dusk (its haze goes by its own distance)
         settings = base.replace(base.find("TimeOfDay=-1"), 12, "TimeOfDay=17.6");
     else if (mode == "rain" || mode == "rainperf" || mode == "treefogperf")
         settings = base + "[Weather]\nRain=1\nRainfall=1\nRainWind=0.3\nWetness=0.8\nPuddles=" +
@@ -725,6 +733,23 @@ int main(int argc, char** argv)
                                              1, 3, 5, 5, 3, 7,  2, 6, 3, 3, 6, 7,  0, 1, 4, 4, 1, 5 };
     GLuint cubeBuffers[2] = {};
     mesh(arrays[1], cube, sizeof cube, 3, cubeIndices, sizeof cubeIndices, cubeBuffers);
+    // (treebatch: the cube and another 400 units off - behind the camera - in one draw, as a track's trees.)
+    float batch[48];
+    unsigned short batchIndices[72];
+    for (int i = 0; i < 24; ++i) {
+        batch[i] = cube[i];
+        batch[24 + i] = cube[i] + (i % 3 == 1 ? 0.0f : 283.0f);
+    }
+    for (int i = 0; i < 36; ++i) {
+        batchIndices[i] = cubeIndices[i];
+        batchIndices[36 + i] = static_cast<unsigned short>(cubeIndices[i] + 8);
+    }
+    if (mode == "hazesheet")  // (the second block a sheet 300 across, 60 up, 1 deep - far behind the first)
+        for (int i = 0; i < 24; ++i)
+            batch[24 + i] = cube[i] * (i % 3 == 0 ? 300.0f : i % 3 == 1 ? 60.0f : 1.0f) + (i % 3 == 2 ? -150.0f : 0.0f);
+    GLuint batchArray = 0, batchBuffers[2] = {};
+    gl.GenVertexArrays(1, &batchArray);
+    mesh(batchArray, batch, sizeof batch, 3, batchIndices, sizeof batchIndices, batchBuffers);
     // (shadowfar: 2400 cubes in one world-space buffer, out to 300 units ahead and 150 to either side.)
     constexpr int kFarBoxes = 2400;
     GLuint farArray = 0;
@@ -757,14 +782,14 @@ int main(int argc, char** argv)
     // one, with only what changed sent again.)
     // (crowdfar: as crowdtex, its rows spread out to ~250 units off - most of it beyond 50 m in the game's
     // feet, where small see-through things aren't drawn again for their depth.)
-    const bool crowdTex = mode == "crowdtex" || mode == "crowdtexperf" || mode == "crowdfar";
+    const bool crowdTex = mode == "crowdtex" || mode == "crowdtexperf" || mode == "crowdfar" || mode == "fewfar";
     const bool crowdScene = mode == "crowd" || mode == "crowdstream" || mode == "crowdperf" || crowdTex;
     GLuint crowdTextures[3] = {};
     if (crowdScene) {
         std::vector<unsigned short> crowdIndices;
         for (int k = 0; k < kCrowd; ++k) {
             const float bx = -24.0f + (k % 60) * 0.8f + (k / 60 % 2) * 0.4f,
-                        bz = -20.0f - (k / 60) * (mode == "crowdfar" ? 12.0f : 2.0f);
+                        bz = -20.0f - (k / 60) * (mode == "crowdfar" || mode == "fewfar" ? 12.0f : 2.0f);
             for (int v = 0; v < 8; ++v) {
                 crowdVertices.push_back(cube[v * 3] * 0.5f + bx);
                 crowdVertices.push_back(cube[v * 3 + 1] * 1.8f);
@@ -1630,7 +1655,9 @@ int main(int argc, char** argv)
             gl.BindVertexArray(crowdArray);
             p_glDepthMask(GL_FALSE);
             for (int k = 0; k < kCrowd; ++k) {
-                if (mode != "crowd" && k % 300 == 0) {
+                if (mode == "fewfar" && (k < 600 || k >= 616))
+                    continue;  // (16 people, 120 units and more off)
+                if (mode != "crowd" && (k % 300 == 0 || (mode == "fewfar" && k == 600))) {
                     gl.BindBuffer(0x8892, crowdBuffers[0]);
                     gl.BufferData(0x8892, static_cast<ptrdiff_t>(crowdVertices.size() * sizeof(float)), crowdVertices.data(), 0x88E0);
                 }
@@ -1646,10 +1673,14 @@ int main(int argc, char** argv)
                 p_glBindTexture(GL_TEXTURE_2D, 0);
             p_glDepthMask(GL_TRUE);
         }
-        if (mode == "treeghost" || mode == "treestream") {  // (a 1 m grey block on the dirt 5 m ahead, a little left, no depth written)
+        if (mode == "treeghost" || mode == "treestream" || mode == "treebatch" || mode == "hazesheet" || mode == "softhaze") {  // (a 1 m grey block on the dirt 5 m ahead, a little left, no depth written)
             if (mode == "treestream") {  // (its geometry written afresh every frame, as the game does its trees' billboards)
                 gl.BindBuffer(0x8892, cubeBuffers[0]);
                 gl.BufferData(0x8892, static_cast<ptrdiff_t>(sizeof cube), cube, 0x88E8);
+            }
+            if (mode == "treebatch" || mode == "hazesheet") {  // (the two blocks' geometry written afresh every frame)
+                gl.BindBuffer(0x8892, batchBuffers[0]);
+                gl.BufferData(0x8892, static_cast<ptrdiff_t>(sizeof batch), batch, 0x88E8);
             }
             gl.UniformMatrix4fv(oProj, 1, GL_FALSE, projection);
             gl.Uniform3fv(oLight, 1, sunEye);
@@ -1659,9 +1690,26 @@ int main(int argc, char** argv)
             gl.UniformMatrix4fv(oMv, 1, GL_FALSE, trunkView);
             const float grey[3] = { 0.42f, 0.4f, 0.38f };
             gl.Uniform3fv(oColor, 1, grey);
-            gl.BindVertexArray(arrays[1]);
+            const bool batched = mode == "treebatch" || mode == "hazesheet";
+            static GLuint softPicture = 0;
+            if (mode == "softhaze") {  // (a picture 16 across, a quarter see-through all over: haze, smoke)
+                if (!softPicture) {
+                    std::vector<unsigned char> texels(16 * 16 * 4);
+                    for (size_t i = 0; i < texels.size(); i += 4) {
+                        texels[i] = texels[i + 1] = texels[i + 2] = 200;
+                        texels[i + 3] = 64;
+                    }
+                    p_glGenTextures(1, &softPicture);
+                    p_glBindTexture(GL_TEXTURE_2D, softPicture);
+                    p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+                }
+                p_glBindTexture(GL_TEXTURE_2D, softPicture);
+            }
+            gl.BindVertexArray(batched ? batchArray : arrays[1]);
             p_glDepthMask(GL_FALSE);
-            p_glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, nullptr);
+            p_glDrawElements(GL_TRIANGLES, batched ? 72 : 36, GL_UNSIGNED_SHORT, nullptr);
+            if (mode == "softhaze")
+                p_glBindTexture(GL_TEXTURE_2D, 0);
             p_glDepthMask(GL_TRUE);
         }
         if (mode == "skyghost") {
@@ -2019,12 +2067,36 @@ int main(int argc, char** argv)
         const Pixel flarePixel = At(flareX, 130), beside = At(flareX - 45, 130);
         const bool timeOfDay = mode == "night" || mode == "rainnight" || mode == "headlight" || mode == "narrowbeam" || mode == "thirdperson" ||
                                mode == "headlightup" || mode == "headlightdown" || mode == "headlightamber" ||
-                               mode == "headlightrainbow" || mode == "skyghost" || mode == "crowd" || mode == "crowdstream" || mode == "crowdtex" || mode == "crowdfar";
+                               mode == "headlightrainbow" || mode == "skyghost" || mode == "crowd" || mode == "crowdstream" || mode == "crowdtex" || mode == "crowdfar" ||
+                               mode == "fewfar";
         printf("    lens flare %d %d %d, beside it %d %d %d\n", flarePixel.r, flarePixel.g, flarePixel.b, beside.r, beside.g, beside.b);
         if (timeOfDay)
             Check(Near(flarePixel, beside, 6), "the game's lens flare is hidden under a time of day of our own");
         else if (!roostRun)  // (the roost's dust cloud can drift in front of it there, dimming it)
             Check(flarePixel.r > beside.r + 40 || flarePixel.r == 255, "the game's lens flare is drawn as usual");
+    }
+
+    if (mode == "fewfar") {
+        // (A few small see-through pictures far off - a supercross track's flaggers and cameramen - drawn
+        // again for their depth: left out, as a crowd's thousands are, the ground's look went over them.)
+        std::string log;
+        FILE* in = _wfsopen((dir + L"MXS_REMASTERED.log").c_str(), L"rb", _SH_DENYNO);
+        if (in) {
+            char buffer[4096];
+            size_t got;
+            while ((got = fread(buffer, 1, sizeof buffer, in)) > 0)
+                log.append(buffer, got);
+            fclose(in);
+        }
+        int most = 0;
+        for (size_t at = log.find("see-through draws drawn again"); at != std::string::npos; at = log.find("see-through draws drawn again", at + 1)) {
+            const size_t start = log.rfind("postfx: ", at);
+            int n = 0;
+            if (start != std::string::npos && sscanf(log.c_str() + start, "postfx: %d", &n) == 1)
+                most = n > most ? n : most;
+        }
+        printf("    far-off people drawn again for their depth: %d a frame\n", most);
+        Check(most >= 16, "a few small see-through pictures far off (16, not a crowd) are drawn again for their depth");
     }
 
     if (mode == "off" || mode == "neutral") {
@@ -2211,7 +2283,7 @@ int main(int argc, char** argv)
         printf("    the blocks from row %d to %d: top third %.1f, bottom third %.1f (a step of %.1f)\n", top, bottom, upper, lower,
                std::fabs(upper - lower));
         Check(std::fabs(upper - lower) < 3.0, "what's drawn see-through is fogged as far off as it is, alike all the way up");
-    } else if (mode == "treeghost" || mode == "treestream") {
+    } else if (mode == "treeghost" || mode == "treestream" || mode == "treebatch" || mode == "hazesheet" || mode == "softhaze") {
         // The block's middle on screen, and how much its pixels vary (the dirt's grain through it would).
         const float world[4] = { -1.6f, 0.5f, -5.0f, 1 };
         float eye[4] = {}, clip[4] = {};
@@ -2235,7 +2307,30 @@ int main(int argc, char** argv)
             }
         const double mean = sum / n, spread = std::sqrt(std::fmax(sum2 / n - mean * mean, 0.0));
         printf("    the block at (%d, %d): brightness %.1f, varying by %.2f\n", tx, ty, mean, spread);
-        Check(spread < 2.0, "what's drawn see-through over the dirt keeps its own look (no grain, AO or shadow through it)");
+        if (mode != "hazesheet" && mode != "softhaze")
+            Check(spread < 2.0, "what's drawn see-through over the dirt keeps its own look (no grain, AO or shadow through it)");
+        if (mode == "treebatch" || mode == "hazesheet" || mode == "softhaze") {
+            // (Trees drawn many to a draw, its box hundreds of metres across: never taken for a stadium's haze -
+            // taken for it, they weren't drawn again for their depth and the ground's look went over them.)
+            std::string log;
+            FILE* in = _wfsopen((dir + L"MXS_REMASTERED.log").c_str(), L"rb", _SH_DENYNO);
+            if (in) {
+                char buffer[4096];
+                size_t got;
+                while ((got = fread(buffer, 1, sizeof buffer, in)) > 0)
+                    log.append(buffer, got);
+                fclose(in);
+            }
+            if (mode == "softhaze")
+                Check(log.find("soft all over") != std::string::npos,
+                      "a see-through picture soft all over (a stadium's low fog, in pieces too small to tell by size) is taken for haze");
+            else if (mode == "treebatch")
+                Check(!log.empty() && log.find("haze or a glow") == std::string::npos && log.find("soft all over") == std::string::npos,
+                      "trees drawn many to a draw (its box 400 units across, each one small) aren't taken for haze");
+            else
+                Check(log.find("haze or a glow") != std::string::npos,
+                      "a see-through sheet 300 units across (a stadium's haze) is taken for haze: the ground behind keeps its look");
+        }
     } else if (mode == "skyghost") {
         // Where the green block is on screen (its middle), and the sky beside it.
         float eye[4] = {}, clip[4] = {};

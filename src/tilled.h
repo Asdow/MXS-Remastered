@@ -32,6 +32,10 @@ void NewTrack();
 // rows are then laid at once from the track's own decals (the brush strokes it's painted with).
 bool WantsHeights();
 void SetHeights(int width, double low, double high);  // (width 0: none to be had)
+// The heights themselves (world units; row j, column i: x = i, z = j heightmap texels - as the game's terrain
+// shader reads them), handed over before SetHeights: the rows let go where the ground is steep (berms, jump
+// faces), as a track's crew tills only the flat of the track.
+void SetHeightField(std::vector<float> heights, int width, int height);
 
 // A rider in the game's recording (gamertags' thread): rider is any number that's the same for the same
 // rider in the same recording (0 never); x and z in the world (game units); t its time (seconds, its own

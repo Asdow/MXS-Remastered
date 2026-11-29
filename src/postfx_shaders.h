@@ -628,9 +628,12 @@ float NotSand(float yellow) { return max(1.0 - smoothstep(0.43, 0.49, yellow), T
 
 // Tilled dirt (Config::tilledDirt): the dirt worked into rows beside the line a rider took there (the
 // map: how far left or right of it this is, so the rows bend with it), with loose clumps over them; where
-// nobody has ridden yet, the clumps alone (churned). Round-topped ridges, sharp furrows, 0.8 m apart and
-// 10 cm deep, lit as Dirt lights its bumps; the rows let go before they're finer than a pixel. tamped: how
-// much a tire has dug and packed it here (tamped: a rut - no rows in it, few clumps).
+// nobody has ridden yet, the clumps alone (churned). Round-topped ridges, sharp furrows, 33 cm apart and
+// 7 cm deep - a ripper's tines, as the user's photos of a tilled track (they were 0.8 m: too few) - lit as
+// Dirt lights its bumps, dark in the furrows; the rows let go before they're finer than a pixel, the ground
+// keeping their darkness on average (it didn't look untilled further off). Not on the steep (berms, jump
+// faces): the map's sureness lets go there (tilled.cpp MakeFlat). tamped: how much a tire has dug and packed
+// it here (tamped: a rut - no rows in it, few clumps).
 vec3 Tilled(vec3 c, vec3 p, vec3 wp, vec3 dwx, vec3 dwy, vec3 n, float z, float mask, float tamped)
 {
     float m = u_metre;
@@ -648,14 +651,15 @@ vec3 Tilled(vec3 c, vec3 p, vec3 wp, vec3 dwx, vec3 dwy, vec3 n, float z, float 
     vec2 g = vec2(ax - here.r, az - here.r) / u_tillTexel;
     float glen = length(g);
     vec2 gd = g / max(glen, 1e-4);
-    float rows = here.g * inMap * smoothstep(0.3, 0.5, glen) * (1.0 - smoothstep(2.2, 3.0, glen)) * (1.0 - tamped);
-    float period = 0.8 * m;
+    float tilled = here.g * inMap * smoothstep(0.3, 0.5, glen) * (1.0 - smoothstep(2.2, 3.0, glen)) * (1.0 - tamped);
+    float period = 0.33 * m;
     float span = max(abs(dot(dwx.xz, gd)), abs(dot(dwy.xz, gd))) / period;  // rows a pixel spans
-    rows *= 1.0 - smoothstep(0.15, 0.35, span);  // (before they shimmer)
+    float seen = 1.0 - smoothstep(0.15, 0.35, span);  // (before they shimmer)
+    float rows = tilled * seen;
     float x = 3.14159265 * here.r / period;
     float s = sin(x);
     float h = abs(s);  // 0 in a furrow, 1 on a ridge's top
-    float slope = 3.14159265 * cos(x) * (s < 0.0 ? -1.0 : 1.0) * (0.1 * m) / period;
+    float slope = 3.14159265 * cos(x) * (s < 0.0 ? -1.0 : 1.0) * (0.07 * m) / period;
     // The clumps: the detail texture read large, nearer only.
     float lumps = (1.0 - smoothstep(10.0 * m, 35.0 * m, z)) * (1.0 - 0.8 * tamped);
     vec3 w = pow(abs(n), vec3(4.0));
@@ -668,7 +672,8 @@ vec3 Tilled(vec3 c, vec3 p, vec3 wp, vec3 dwx, vec3 dwy, vec3 n, float z, float 
     float before = max(dot(n, u_lightWorld), 0.0) * 0.8 + 0.3;
     float after = max(dot(nd, u_lightWorld), 0.0) * 0.8 + 0.3;
     float shade = clamp(after / before, 0.45, 1.7);
-    float cavity = mix(1.0, mix(0.62, 1.08, h), rows) * (1.0 + (lt.b - 0.5) * 0.6 * lumps);
+    // (Furrows dark, ridges lit; too fine to draw, their average: 0.52 + 0.58 x 2/pi.)
+    float cavity = mix(1.0, mix(0.52, 1.1, h), rows) * mix(1.0, 0.89, tilled * (1.0 - seen)) * (1.0 + (lt.b - 0.5) * 0.6 * lumps);
     float albedo = 1.0 + (lt.a - 0.5) * 0.5 * lumps;
     vec3 lit = c * (shade * cavity * albedo * 0.93);  // (freshly worked: a touch darker)
     return mix(c, lit, mask);
@@ -1440,19 +1445,11 @@ void main()
         // (By more than a nudge: a stadium lays a faint overlay over its whole floor and stands, drawn
         // without depth, floating above the dirt in places - it moved the floor's colour a few steps and
         // took everything past ~15 m for "seen through": no shadows there. A tree's leaves change it a lot.)
-        // How much: what has a colour of its own (a tree's leaves: the hue changes) all of it seen
-        // through, as before; what only greys or lightens it evenly (a supercross stadium's smoke and light
-        // haze) only when that's strong - faint, it's the ground's own look under it, a share seen
-        // through. (All or nothing, the dirt's look went in blotches the smoke's shape, the game's own
-        // ground showing through: the user's "glitch".)
-        vec3 shift = drawn - shot;
-        float moved = max(abs(shift.r), max(abs(shift.g), abs(shift.b)));
-        float tinted = smoothstep(0.25, 0.5, (max(shift.r, max(shift.g, shift.b)) - min(shift.r, min(shift.g, shift.b))) / max(moved, 1e-4));
-        // (Only lighter, in every channel: light - a coloured glow too, the blue of a stadium's tower -
-        // laid over the ground, as haze is. A leaf darkens a channel of the dirt behind it at least.)
-        tinted *= 1.0 - step(-2.0 / 255.0, min(shift.r, min(shift.g, shift.b)));
-        float from = mix(48.0, 8.5, tinted) / 255.0;
-        seeShare = smoothstep(from, from + mix(48.0, 4.0, tinted) / 255.0, moved);
+        // (All or nothing, as it was: the haze that changed it by a little - a supercross stadium's - isn't
+        // kept for its own depth at all now (kHugeSeeMetres), so it's never told apart here. Shares by how
+        // much it changed, and "only lighter: light", took leaves lighter than the dirt behind for haze - the
+        // ground's look over the trees.)
+        seeShare = any(greaterThan(abs(drawn - shot), vec3(8.5 / 255.0))) ? 1.0 : 0.0;
         overGround = seeShare > 0.0;
         // Only what's known to stand in front: where no see-through draw's own depth was drawn (one that
         // couldn't be drawn again), it's taken for the ground's own look.

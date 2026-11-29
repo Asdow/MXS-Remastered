@@ -202,6 +202,66 @@ int main()
         sameLaps = whole.rows[i].name == b3.rows[i].name && whole.rows[i].lapsDown == b3.rows[i].lapsDown;
     }
     Check(sameLaps, "joined mid-race: the leader's lap and the laps down as if counted from the start (from the race's clock)");
+    // A race of 60 s + 1 lap, the riders standing in the gate till it drops at 13.875 s (as the game's
+    // recordings have it), then at their speeds; ridden on for a minute after (the cool-down lap): the
+    // timer from the drop, time up, LAST LAP, the leader's flag, everyone after it finished at their next
+    // time over the line, and the order kept from there.
+    standings::TestReset();
+    standings::NewRace(12, { "96", "94", "3", "26" }, { "Lawrence", "Roczen", "Tomac", "Prado" },
+                       { "crf450(2025)|x", "rmz450|x", "yz450f|x", "250sxf(2018)|x" }, 2, 1, 60.0);
+    standings::SetCourse(1, gates, { 0, 1, 2, 3 }, { 3, 0, 1, 2, 3 });
+    const double drop = 1776.0 / 128.0;
+    bool sawTimeUp = false, sawLast = false;
+    double finishedAt = -1;
+    std::vector<std::string> atFlag;
+    for (int step = 0; step <= 50 * 160; ++step) {
+        const double t = step / 50.0;
+        batch.clear();
+        for (int r = 0; r < 4; ++r) {
+            float x, z;
+            // (Slow ones a bit quicker here: all on the lead lap but D, a lap down by the end.)
+            const double v = r == 3 ? 15.0 : speed[r];
+            At(v * std::max(0.0, t - drop), x, z);
+            batch.push_back(standings::Sample{ r, x, z, t });
+        }
+        standings::Feed(12, batch);
+        standings::Board now;
+        unsigned nowVersion = 0;
+        standings::Current(now, nowVersion);
+        sawTimeUp = sawTimeUp || now.phase == standings::kTimeUp;
+        sawLast = sawLast || (now.phase == standings::kTimeUp && now.toGo == 1);
+        if (now.phase == standings::kFinished && finishedAt < 0) {
+            finishedAt = t;
+            char status[32];
+            standings::StatusText(now, status, sizeof status);
+            printf("  the flag at %.2f s (timer %.2f): [%s]\n", t, now.clock, status);
+        }
+        if (step == 50 * 120)
+            for (const standings::Row& r : now.rows)
+                atFlag.push_back(r.name);
+    }
+    standings::Board end;
+    unsigned endVersion = 0;
+    standings::Current(end, endVersion);
+    for (size_t i = 0; i < end.rows.size(); ++i)
+        printf("    %zu. %s -%.3f%s%s\n", i + 1, end.rows[i].name.c_str(), end.rows[i].gap, end.rows[i].lapsDown ? " (laps down)" : "",
+               end.rows[i].finished ? "  FINISHED" : "");
+    // (A: 400 units a lap at 25/s, 16 s; its laps end at the line, 410 + 400k units in. Time's up 73.875 s
+    // in: A's lap then ends at 1610 units (64.4 s after the drop: 78.3 s) - then one more, at 2010 (94.3 s).)
+    Check(sawTimeUp && sawLast && std::fabs(finishedAt - (drop + 2010.0 / 25.0)) < 0.1,
+          "a race of time + 1 lap: time up, LAST LAP, the leader's flag at the line after (drop + 80.4 s)");
+    std::vector<std::string> endNames;
+    for (const standings::Row& r : end.rows)
+        endNames.push_back(r.name);
+    bool allIn = end.rows.size() == 4;
+    for (size_t i = 0; allIn && i < 4; ++i)
+        allIn = end.rows[i].finished;
+    // (The timer a touch short: the gate's drop is seen once riders have moved 2 units off. C 400 units
+    // behind at the flag, D 800: one and two laps down.)
+    Check(end.phase == standings::kFinished && allIn && endNames == atFlag && std::fabs(end.clock - 2010.0 / 25.0) < 0.2 &&
+              endNames.size() == 4 && endNames[0] == "Lawrence" && endNames[3] == "Prado" && end.rows[1].lapsDown == 0 &&
+              end.rows[2].lapsDown == 1 && end.rows[3].lapsDown == 2,
+          "after the flag: everyone finished at the line, the order kept through the cool-down lap, the timer stopped at the race's time");
     std::vector<int> places;
     unsigned placesVersion = 0;
     Check(standings::Places(places, placesVersion) && places.size() == 4 && places[0] == 1 && places[1] == 2 && places[2] == 3 && places[3] == 4,

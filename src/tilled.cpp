@@ -69,6 +69,8 @@ struct State {
     std::atomic<int>    heights{ 0 }, heightsWidth{ 0 };
     std::atomic<double> paintYellow{ -1.0 };  // the track's own paint's yellow (PaintYellow; -1 not known)
     std::atomic<double> heightsLow{ 0.0 }, heightsHigh{ 0.0 };
+    std::vector<float>  field;              // the heights themselves (SetHeightField; under lock), fieldW x fieldH
+    int                 fieldW = 0, fieldH = 0;
     // Counts, for the report.
     std::atomic<long long> segments{ 0 }, samples{ 0 };
 };
@@ -103,6 +105,61 @@ void Build(State& s, double world)
     g_builtFor = world;
     g_last.clear();
 }
+
+// ---- Where the ground is flat enough to till (the thread's) -----------------------------------------
+// A track's crew tills the flat of the track: not the berms (banked), not up a jump's face - the rows let
+// go as the ground tilts from 8 to 16 degrees (the main track's rollers and bumps under that), over its
+// slope across ~2 heightmap texels each way. Per map texel, 0..1 (empty: no heights - flat everywhere).
+std::vector<float> g_flat;
+
+void MakeFlat(State& s, double world)
+{
+    std::vector<float> field;
+    int fw = 0, fh = 0;
+    {
+        const std::lock_guard<std::mutex> hold(s.lock);
+        field = s.field;
+        fw = s.fieldW;
+        fh = s.fieldH;
+    }
+    g_flat.clear();
+    if (fw < 8 || fh < 8 || field.size() != static_cast<size_t>(fw) * fh || world <= 0)
+        return;
+    const double spacing = world / fw;  // (the game's heightmap: its terrain.hf's 2^(n+1) texels across the world)
+    const auto H = [&](int i, int j) {
+        i = std::min(std::max(i, 0), fw - 1);
+        j = std::min(std::max(j, 0), fh - 1);
+        return static_cast<double>(field[static_cast<size_t>(j) * fw + i]);
+    };
+    // Its slope (rise over run) at each heightmap texel, over two each way.
+    std::vector<float> slope(field.size());
+    for (int j = 0; j < fh; ++j)
+        for (int i = 0; i < fw; ++i) {
+            const double gx = (H(i + 2, j) - H(i - 2, j)) / (4.0 * spacing), gz = (H(i, j + 2) - H(i, j - 2)) / (4.0 * spacing);
+            slope[static_cast<size_t>(j) * fw + i] = static_cast<float>(std::sqrt(gx * gx + gz * gz));
+        }
+    const double lo = std::tan(8.0 * 3.14159265358979 / 180.0), hi = std::tan(16.0 * 3.14159265358979 / 180.0);
+    const double texel = world / kSize;
+    g_flat.assign(static_cast<size_t>(kSize) * kSize, 1.0f);
+    long long steep = 0;
+    for (int j = 0; j < kSize; ++j)
+        for (int i = 0; i < kSize; ++i) {
+            // (Its slope there, between the heightmap's texels.)
+            const double hx = (i + 0.5) * texel / spacing, hz = (j + 0.5) * texel / spacing;
+            const int i0 = std::min(std::max(static_cast<int>(std::floor(hx)), 0), fw - 2), j0 = std::min(std::max(static_cast<int>(std::floor(hz)), 0), fh - 2);
+            const double fx = std::min(std::max(hx - i0, 0.0), 1.0), fz = std::min(std::max(hz - j0, 0.0), 1.0);
+            const auto S = [&](int a, int b) { return static_cast<double>(slope[static_cast<size_t>(b) * fw + a]); };
+            const double sl = (S(i0, j0) * (1 - fx) + S(i0 + 1, j0) * fx) * (1 - fz) + (S(i0, j0 + 1) * (1 - fx) + S(i0 + 1, j0 + 1) * fx) * fz;
+            const double t = std::min(std::max((sl - lo) / (hi - lo), 0.0), 1.0);
+            const float flat = static_cast<float>(1.0 - t * t * (3.0 - 2.0 * t));
+            g_flat[static_cast<size_t>(j) * kSize + i] = flat;
+            steep += flat < 0.5f ? 1 : 0;
+        }
+    Log("tilled dirt: the ground's slope from its heightmap (%d x %d, %.2f units a texel): %.1f%% of the track's square too steep to till "
+        "(berms, jump faces, hills)", fw, fh, spacing, 100.0 * static_cast<double>(steep) / (static_cast<double>(kSize) * kSize));
+}
+
+float FlatAt(size_t k) { return g_flat.empty() || k >= g_flat.size() ? 1.0f : g_flat[k]; }
 
 // ---- The rows already there: from the track's own decals (the thread's) ----------------------------
 // A track is painted with decals, laid in strokes as the builder drags the brush - along the track for
@@ -1076,6 +1133,7 @@ void LayDecals(State& s)
     if (g_decalsFor == s.generation || s.heights != 1 || g_builtFor <= 0)
         return;
     g_decalsFor = s.generation;
+    MakeFlat(s, g_builtFor);  // (riding's rows let go on the steep too)
     Catalogue();
     const TrackFiles* track = Identify(g_builtFor, s.heightsWidth, s.heightsLow, s.heightsHigh);
     if (!track) {
@@ -1115,7 +1173,7 @@ void LayDecals(State& s)
     for (size_t k = 0; k < across.size(); ++k)
         if (sure[k] > 0) {
             s.across[k] = across[k];
-            s.sure[k] = static_cast<uint8_t>(std::lround(255.0f * sure[k]));
+            s.sure[k] = static_cast<uint8_t>(std::lround(255.0f * sure[k] * FlatAt(k)));  // (none on the steep)
             s.who[k] = kDecals;
         }
     for (uint8_t& d : s.dirty)
@@ -1158,7 +1216,7 @@ void Lay(State& s, int rider, double ax, double az, double bx, double bz, double
             s.across[k] = static_cast<float>(side >= 0 ? distance : -distance);
             const double edge = distance / reach;  // (eased out over its last quarter)
             const double ease = edge < 0.75 ? 1.0 : std::max(0.0, 1.0 - (edge - 0.75) / 0.25);
-            s.sure[k] = static_cast<uint8_t>(std::lround(255.0 * ease * ease * (3.0 - 2.0 * ease)));
+            s.sure[k] = static_cast<uint8_t>(std::lround(255.0 * ease * ease * (3.0 - 2.0 * ease) * FlatAt(k)));
             s.who[k] = rider;
             s.when[k] = now;
             uint8_t& d = s.dirty[static_cast<size_t>(j / kTile) * kTiles + i / kTile];
@@ -1354,6 +1412,15 @@ bool WantsHeights()
 {
     const State& s = TheState();
     return s.on && s.heights == 0 && TestWorld() <= 0;
+}
+
+void SetHeightField(std::vector<float> heights, int width, int height)
+{
+    State& s = TheState();
+    const std::lock_guard<std::mutex> hold(s.lock);
+    s.field = std::move(heights);
+    s.fieldW = width;
+    s.fieldH = height;
 }
 
 void SetHeights(int width, double low, double high)

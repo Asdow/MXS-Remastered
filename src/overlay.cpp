@@ -5343,7 +5343,8 @@ void LapTimerUpdate(double now)
     // The standings (the board, or the places on the gamer tags): the recording read for them, and the
     // track's gates handed on once it's told.
     const Config& boardCfg = GetConfig();
-    const bool board = boardCfg.standings || (boardCfg.gamerTags && boardCfg.gamerTagPlace);
+    // (And for the lap timer: your place in the race on it.)
+    const bool board = boardCfg.standings || (boardCfg.gamerTags && boardCfg.gamerTagPlace) || boardCfg.lapTimer;
     gamertags::FeedStandings(board);
     // The track the game's recording names: the lap timer takes it (it can't tell a stadium's tracks
     // apart by their start gate).
@@ -5555,6 +5556,16 @@ void LapTimerFrame(HWND window, double now)
     const uint32_t amber = Rgba(255, 176, 64, 1.0f);
     Draw(kFontSection, left, row1, "LAP", label, smallPx);
     Draw(kFontSection, left + Wide(kFontSection, "LAP ", smallPx), row1, lapNumber, d.lap > 0 ? text : blank, smallPx);
+    // Your place in the race (as the standings count it), after the lap: P15.
+    {
+        int place = 0, of = 0;
+        if (standings::OwnPlace(place, of)) {
+            char where[8];
+            snprintf(where, sizeof where, "P%d", place);
+            const float px = left + Wide(kFontSection, "LAP ", smallPx) + Wide(kFontSection, lapNumber, smallPx) + U(14);
+            Draw(kFontSection, px, row1, where, place <= 3 ? Rgba(255, 196, 64, 1.0f) : text, smallPx);
+        }
+    }
     {
         const float gw = Wide(kFontSection, gate, smallPx), gx = right - gw;
         const uint32_t gColor = d.lap > 0 && !d.valid ? amber : kAccentHot;
@@ -5667,7 +5678,7 @@ void StandingsFrame(HWND window, double now)
     // What it says (the board copied only when it has changed).
     static standings::Board board;
     static unsigned version = 0;
-    const bool have = standings::Current(board, version);
+    const bool have = standings::Current(board, version) && !board.rows.empty();
     RECT client;
     if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
         return;
@@ -5795,6 +5806,12 @@ void StandingsFrame(HWND window, double now)
             return TextWidth(font, str, 0) * k;
         };
         Shadowed(kFontSection, px + U(6), py + U(2), "Standings", white, U(22), 0.2f);
+        {
+            char status[32];
+            standings::StatusText(board, status, sizeof status);
+            const float statusPx = U(15);
+            Shadowed(kFontSection, px + pw - U(8) - Width(kFontSection, status, statusPx), py + U(7), status, gold, statusPx, 0.2f);
+        }
         const float rowH = U(23), textPx = U(16), numPx = U(14);
         const float firstRowY = py + U(28);
         if (!have)
@@ -5862,13 +5879,10 @@ void StandingsFrame(HWND window, double now)
         // Under it: STANDINGS, and the leader's lap on the right in red.
         const float barY = py + logoH, barH = U(26);
         Rect(px, barY, pw, barH, barBack);
-        char lapText[24];
-        if (have && board.lap > 0 && board.laps > 0)
-            snprintf(lapText, sizeof lapText, "LAP %d/%d", board.lap, board.laps);
-        else if (have && board.lap > 0)
-            snprintf(lapText, sizeof lapText, "LAP %d", board.lap);
-        else
-            snprintf(lapText, sizeof lapText, "RACE");
+        // (The race: its timer from the gate dropping - its time left counting down, or a race of laps
+        // its lap and time - then the laps to go and FINISHED; before the gate, how long it is.)
+        char lapText[32];
+        standings::StatusText(board, lapText, sizeof lapText);
         const float titlePx = U(19), lapPx = U(15);
         Draw(kFontBoard, px + U(12), std::round(barY + (barH - titlePx) * 0.5f), "Standings", white, titlePx);
         Draw(kFontBoard, px + pw - U(12) - Wide(kFontBoard, lapText, lapPx), std::round(barY + (barH - lapPx) * 0.5f), lapText, redText, lapPx);
@@ -5954,13 +5968,10 @@ void StandingsFrame(HWND window, double now)
         titleX = lx + lw + U(8);
         Rect(titleX - U(5), py + U(5), std::fmax(1.0f, U(1)), barH - U(10), Rgba(90, 90, 96, 1.0f));  // (a thin line between, as theirs)
     }
-    char lapText[24];
-    if (have && board.lap > 0 && board.laps > 0)
-        snprintf(lapText, sizeof lapText, "LAP %d/%d", board.lap, board.laps);
-    else if (have && board.lap > 0)
-        snprintf(lapText, sizeof lapText, "LAP %d", board.lap);
-    else
-        snprintf(lapText, sizeof lapText, "RACE");
+    // (The race: its timer from the gate dropping - its time left counting down, or a race of laps
+    // its lap and time - then the laps to go and FINISHED; before the gate, how long it is.)
+    char lapText[32];
+    standings::StatusText(board, lapText, sizeof lapText);
     const float titlePx = U(17), lapPx = U(13);
     Draw(kFontBoard, titleX, py - U(1), "Standings", white, titlePx);
     Draw(kFontBoard, titleX, py + U(14), lapText, blueText, lapPx);

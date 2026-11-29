@@ -44,7 +44,28 @@ namespace {
 
 struct Gate {
     double cx = 0, cz = 0, dx = 0, dz = 0;  // its middle, and the way through it (as long as it's wide), x and z
+    bool   either = false;                  // ridden through backwards somewhere in the laps: either way (MarkEither)
 };
+
+// A gate ridden through backwards somewhere in the laps (the way from the checkpoint before it to the one
+// after against the way it faces): crossed either way. (Arlington's laps ride back over the start
+// straight's first gate - it faces the way out of the start - so it was never crossed after the first
+// lap: every lap "missed G4", invalid. The game counts it.)
+void MarkEither(std::vector<Gate>& gates, const std::vector<int>& seq, bool round)
+{
+    const int n = static_cast<int>(seq.size());
+    for (int i = 0; i < n; ++i) {
+        const int before = i > 0 ? seq[static_cast<size_t>(i - 1)] : round ? seq[static_cast<size_t>(n - 1)] : seq[static_cast<size_t>(i)];
+        const int after = i + 1 < n ? seq[static_cast<size_t>(i + 1)] : round ? seq[0] : seq[static_cast<size_t>(i)];
+        if (before == after)
+            continue;
+        Gate& g = gates[static_cast<size_t>(seq[static_cast<size_t>(i)])];
+        const Gate& a = gates[static_cast<size_t>(before)];
+        const Gate& b = gates[static_cast<size_t>(after)];
+        if ((b.cx - a.cx) * g.dx + (b.cz - a.cz) * g.dz < 0)
+            g.either = true;
+    }
+}
 
 struct Track {
     std::string        name;
@@ -145,6 +166,10 @@ bool ParseGates(const std::string& name, const std::string& text, Track& out)
     // file lists it. (Not a straight run's - Straight Rhythm's laps, 3 to 20, never pass 20 to start.)
     if (!out.normal.empty() && !out.first.empty() && out.first.back() == out.normal.back() && out.normal.front() != out.normal.back())
         out.normal.insert(out.normal.begin(), out.normal.back());
+    if (count >= 2) {
+        MarkEither(out.gates, out.first, false);
+        MarkEither(out.gates, out.normal, true);
+    }
     return count >= 2 && out.normal.size() >= 3;
 }
 
@@ -363,7 +388,7 @@ double Crossing(double ax, double az, double bx, double bz, const Gate& g, doubl
     const double rx = bx - ax, rz = bz - az;
     // (Only clearly backwards left out: through a turn a rider can cross a line well off its way.)
     const double lr = std::sqrt(rx * rx + rz * rz), lg = std::sqrt(g.dx * g.dx + g.dz * g.dz);
-    if (lr <= 0 || lg <= 0 || rx * g.dx + rz * g.dz < -0.5 * lr * lg)
+    if (lr <= 0 || lg <= 0 || (!g.either && rx * g.dx + rz * g.dz < -0.5 * lr * lg))
         return -1;
     // Which side of the line each end is on (along the way through; a point right on it counts as past
     // it): crossed when that changes - once, however a position lands on the line. (Taken as the step

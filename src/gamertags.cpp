@@ -115,6 +115,7 @@ public:
         previous_ = 0;
         tick = 0;
         laps = 0;
+        raceTicks = 0;
         own = -1;
     }
     void Feed(const char* bytes, size_t count)
@@ -152,7 +153,8 @@ public:
     unsigned           serial = 0;     // which recording this is (one more each time it starts over)
     std::string        track;
     unsigned           tick = 0;   // the last record's
-    int                laps = 0;   // the race's (0 not known)
+    int                laps = 0;   // the race's (0 not known): with a time, the laps after it
+    long               raceTicks = 0;  // the race's time (128 a second; 0: laps only)
     int                own = -1;   // you: the first state recorded, at the start (-1: you came to watch)
     bool               bad = false;
 
@@ -186,7 +188,7 @@ private:
             // (Then the race's length in ticks, and its laps.)
             if (next && *next == ' ') {
                 char* after = nullptr;
-                std::strtol(next, &after, 10);
+                raceTicks = std::max(0L, std::strtol(next, &after, 10));  // (20 min + 1 lap: 153600 1; 8 laps: 0 8)
                 if (after && *after == ' ')
                     laps = std::max(0, static_cast<int>(std::strtol(after, nullptr, 10)));
             }
@@ -982,7 +984,8 @@ void Work()
                         names.push_back(r.name);
                         bikes.push_back(r.bike);
                     }
-                    standings::NewRace(raceSent, numbers, names, bikes, m.recording.own, m.recording.laps);
+                    standings::NewRace(raceSent, numbers, names, bikes, m.recording.own, m.recording.laps,
+                                       static_cast<double>(m.recording.raceTicks) / kTicks);
                 }
                 static std::vector<standings::Sample> samples;
                 samples.clear();

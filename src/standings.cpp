@@ -14,12 +14,20 @@
 //   rider not counted from the start is taken up where it is - two of a later lap's checkpoints crossed in
 //   order (one alone can be a lane beside it) - and how many laps it had done by then is worked out once a
 //   lap's time is known: from the race's clock, less the first lap and the way round this lap so far.
+//   The race's clock, start and end, as MX Simulator runs a race (read off its own recordings - a 20 minute
+//   + 1 lap main event, a full gate test): the gate drops ~13.9 s into the recording (1776 ticks: everyone
+//   moves off within a few ticks of it); with a time, once it's up the leader finishes the lap it's on, then
+//   the laps after (the leader of that main event crossed the line 3.8 s before time was up, then twice
+//   more, and stopped); everyone else finishes the next time over the line after the leader. A rider that
+//   has finished keeps its place (riding on - the cool-down lap, back to the pits - crossed more checkpoints
+//   and changed the order after the race).
 #include "standings.h"
 
 #include <algorithm>
 #include <cctype>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
@@ -29,6 +37,7 @@ namespace {
 
 struct Gate {
     double cx = 0, cz = 0, dx = 0, dz = 0;
+    bool   either = false;  // ridden through backwards somewhere in the laps: crossed either way (as the lap timer's)
 };
 
 struct Rider {
@@ -48,8 +57,18 @@ struct Rider {
     long long           pending = -1;   // a checkpoint crossed, to be taken up at if the next one follows
     double              firstSeen = -1; // the race's clock at its first state (later than the start: mid-race)
     double              pendingAt = 0;
+    double              finishedAt = -1;   // over the line at the end (from there it isn't counted)
+    int                 afterTime = 0;     // laps it finished once the race's time was up
     size_t Progress() const { return base + times.size(); }
 };
+
+// Where each rider first was and when it first moved off it (from the start: the gate dropping).
+struct Start {
+    bool   have = false;
+    float  x = 0, z = 0;
+    double t = 0, moved = -1;
+};
+constexpr double kGateDrop = 1776.0 / 128.0;  // (joined mid-race, the gate not seen: where it always is)
 
 constexpr size_t kMaxKept = 600000;  // states kept (~14 MB at most: 20 riders for 50 minutes)
 
@@ -72,6 +91,11 @@ struct Data {
     unsigned                 version = 1;
     bool                     recount = false;  // another track told: counted over (on the recording's thread)
     double                   firstLength = 0, lapLength = 0;  // gate to gate, the first lap's way and a later lap's
+    double                   seconds = 0;     // the race's time (0: laps only)
+    double                   dropAt = -1;     // the race's clock when the gate dropped (-1 not yet)
+    double                   finishAt = -1;   // when the leader finished (-1 not yet)
+    double                   clock = -1;      // the race's clock at the newest state
+    std::vector<Start>       starts;
 };
 // (Never freed: the recording's thread may still be going as the game closes.)
 Data& D()
@@ -84,7 +108,7 @@ double Crossing(double ax, double az, double bx, double bz, const Gate& g)
 {
     const double rx = bx - ax, rz = bz - az;
     const double lr = std::sqrt(rx * rx + rz * rz), lg = std::sqrt(g.dx * g.dx + g.dz * g.dz);
-    if (lr <= 0 || lg <= 0 || rx * g.dx + rz * g.dz < -0.5 * lr * lg)
+    if (lr <= 0 || lg <= 0 || (!g.either && rx * g.dx + rz * g.dz < -0.5 * lr * lg))
         return -1;
     const double da = ((ax - g.cx) * g.dx + (az - g.cz) * g.dz) / lg;
     const double db = ((bx - g.cx) * g.dx + (bz - g.cz) * g.dz) / lg;
@@ -108,6 +132,48 @@ int GateAt(const Data& d, size_t place)
     return d.lap[(place - f) % l];
 }
 
+// A lap done by r at place idx in the race's order (its finish line), at: the race's end as MX Simulator
+// runs it (see the top).
+void LapDone(Data& d, Rider& r, size_t idx, double at)
+{
+    const size_t f = d.first.size(), l = d.lap.size();
+    if (r.finishedAt >= 0 || f == 0)
+        return;
+    if (d.finishAt >= 0 && at > d.finishAt) {
+        r.finishedAt = at;
+        return;
+    }
+    if (d.finishAt >= 0)
+        return;
+    const double expiry = d.seconds > 0 && d.dropAt >= 0 ? d.dropAt + d.seconds : -1;
+    const int laps = idx < f ? 1 : 1 + static_cast<int>((idx - (f - 1)) / std::max<size_t>(l, 1));
+    // (Only the leader - furthest round - ends the race: a lapped rider just ahead of it on the track
+    // crossed the line twice once time was up before the leader did, and was taken for the winner.)
+    if (expiry >= 0 && at > expiry)
+        ++r.afterTime;
+    for (const Rider& o : d.riders)
+        if (&o != &r && o.Progress() > r.Progress())
+            return;
+    if (d.seconds > 0) {
+        if (expiry >= 0 && at > expiry && r.afterTime >= d.laps + 1) {
+            d.finishAt = at;
+            r.finishedAt = at;
+        }
+    } else if (d.laps > 0 && laps >= d.laps) {
+        d.finishAt = at;
+        r.finishedAt = at;
+    }
+}
+
+// The checkpoints r just passed, from place from to its progress now: any of them its finish line.
+void Passed(Data& d, Rider& r, size_t from, double at)
+{
+    const size_t f = d.first.size(), l = d.lap.size();
+    for (size_t idx = from; idx < r.Progress(); ++idx)
+        if (f > 0 && (idx == f - 1 || (l > 0 && idx >= f && (idx - (f - 1)) % l == 0)))
+            LapDone(d, r, idx, at);
+}
+
 void Step(Data& d, Rider& r, float x, float z, double t)
 {
     if (!r.have) {
@@ -122,7 +188,7 @@ void Step(Data& d, Rider& r, float x, float z, double t)
     const double dx = x - r.x, dz = z - r.z, dt = t - r.t;
     // (A jump - a reset after a crash, a respawn - crosses nothing on the way: 40 units, and 100 a second.)
     const bool jump = dx * dx + dz * dz > (40.0 + 100.0 * std::max(dt, 0.0)) * (40.0 + 100.0 * std::max(dt, 0.0));
-    if (!jump && !d.gates.empty()) {
+    if (!jump && !d.gates.empty() && r.finishedAt < 0) {
         bool counted = false;
         // (Seen first well into the race, it isn't counted from the start: the start's checkpoints can be
         // on a later lap's way too.)
@@ -135,8 +201,10 @@ void Step(Data& d, Rider& r, float x, float z, double t)
             if (s < 0)
                 continue;
             const double at = r.t + s * dt;
+            const size_t from = r.Progress();
             for (int j = 0; j <= k; ++j)
                 r.times.push_back(at);
+            Passed(d, r, from, at);
             counted = true;
             break;
         }
@@ -164,6 +232,7 @@ void Step(Data& d, Rider& r, float x, float z, double t)
                     r.times.push_back(r.pendingAt);
                     for (size_t k = 0; k < ahead; ++k)
                         r.times.push_back(at);
+                    Passed(d, r, r.base, at);
                     r.pending = -1;
                 } else {
                     r.pending = static_cast<long long>(place);
@@ -262,7 +331,9 @@ void MakeBoard(Data& d)
             newest = std::max(newest, r.t);
     std::vector<int> order;
     for (size_t i = 0; i < d.riders.size(); ++i)
-        if (!d.riders[i].times.empty() && d.riders[i].t > newest - 10.0)
+        // (Not once it has finished, nor anyone once the race is over: the results stay - riders park, or
+        // leave the server, after the flag.)
+        if (!d.riders[i].times.empty() && (d.riders[i].t > newest - 10.0 || d.riders[i].finishedAt >= 0 || d.finishAt >= 0))
             order.push_back(static_cast<int>(i));
     Board b;
     b.laps = d.laps;
@@ -280,8 +351,13 @@ void MakeBoard(Data& d)
         const Rider& leader = d.riders[static_cast<size_t>(order[0])];
         const size_t lp = leader.Progress();
         b.lap = lp < f || l == 0 ? 1 : 2 + static_cast<int>((lp - f) / l);
-        if (b.laps > 0)
+        if (b.laps > 0 && d.seconds <= 0)
             b.lap = std::min(b.lap, b.laps);
+        const int done = lp < f ? 0 : 1 + static_cast<int>((lp - f) / std::max<size_t>(l, 1));
+        if (d.seconds > 0)
+            b.toGo = std::max(0, d.laps + 1 - leader.afterTime);
+        else if (d.laps > 0 && !unsure)
+            b.toGo = std::max(0, d.laps - done);
         if (unsure)
             b.lap = 0;  // (taken up mid-race, laps not worked out yet: the board says RACE)
         for (size_t k = 0; k < order.size() && k < 10; ++k) {
@@ -308,19 +384,26 @@ void MakeBoard(Data& d)
             }
             if (slot == order[0])
                 row.gap = 0;
+            row.finished = r.finishedAt >= 0;
             if (l > 0 && lp >= p + l)
                 row.lapsDown = static_cast<int>((lp - p) / l);
             b.rows.push_back(row);
         }
     }
+    b.seconds = d.seconds;
+    b.clock = d.dropAt >= 0 && d.clock >= d.dropAt ? d.clock - d.dropAt : -1;
+    b.phase = d.finishAt >= 0 ? kFinished : b.clock < 0 ? kBeforeStart : d.seconds > 0 && b.clock >= d.seconds ? kTimeUp : kRunning;
+    if (b.phase == kFinished)
+        b.clock = d.finishAt - d.dropAt;  // (the race's time, kept)
     d.board = b;
-    d.haveBoard = !b.rows.empty();
+    d.haveBoard = !b.rows.empty() || b.phase != kBeforeStart;
     ++d.version;
 }
 
 void Recount(Data& d)
 {
     d.recount = false;
+    d.finishAt = -1;
     for (Rider& r : d.riders) {
         const double keptAt = r.keptAt;
         r = Rider{};
@@ -496,7 +579,7 @@ Maker MakerOf(const std::string& bike)
 }
 
 void NewRace(unsigned serial, const std::vector<std::string>& numbers, const std::vector<std::string>& names,
-             const std::vector<std::string>& bikes, int own, int laps)
+             const std::vector<std::string>& bikes, int own, int laps, double seconds)
 {
     Data& d = D();
     const std::lock_guard<std::mutex> hold(d.lock);
@@ -512,6 +595,9 @@ void NewRace(unsigned serial, const std::vector<std::string>& numbers, const std
     d.riders.assign(names.size(), Rider{});
     d.kept.clear();
     d.recount = false;
+    d.seconds = std::max(0.0, seconds);
+    d.dropAt = d.finishAt = d.clock = -1;
+    d.starts.assign(names.size(), Start{});
     MakeBoard(d);
 }
 
@@ -529,6 +615,38 @@ void Feed(unsigned serial, const std::vector<Sample>& samples)
         if (s.slot < 0 || static_cast<size_t>(s.slot) >= d.riders.size())
             continue;
         Rider& r = d.riders[static_cast<size_t>(s.slot)];
+        d.clock = std::max(d.clock, s.t);
+        // The gate dropping: the second rider to move off where it was at the start (one alone can be
+        // a glitch; alone in the race, the first). Joined mid-race (nobody seen at the start): where it
+        // always is.
+        if (d.dropAt < 0 && static_cast<size_t>(s.slot) < d.starts.size()) {
+            Start& st = d.starts[static_cast<size_t>(s.slot)];
+            if (!st.have) {
+                st.have = true;
+                st.x = s.x;
+                st.z = s.z;
+                st.t = s.t;
+            } else if (st.moved < 0 && st.t < 5.0 && std::fabs(s.x - st.x) + std::fabs(s.z - st.z) > 2.0) {
+                st.moved = s.t;
+                int atStart = 0;
+                std::vector<double> moved;
+                for (const Start& o : d.starts) {
+                    atStart += o.have && o.t < 5.0 ? 1 : 0;
+                    if (o.moved >= 0)
+                        moved.push_back(o.moved);
+                }
+                std::sort(moved.begin(), moved.end());
+                if (moved.size() >= std::min<size_t>(2, static_cast<size_t>(atStart)))
+                    d.dropAt = moved[std::min<size_t>(1, moved.size() - 1)];
+            }
+            if (d.dropAt < 0 && s.t > kGateDrop + 5.0) {
+                bool any = false;
+                for (const Start& o : d.starts)
+                    any = any || (o.have && o.t < 5.0);
+                if (!any)
+                    d.dropAt = kGateDrop;
+            }
+        }
         if (s.t - r.keptAt >= 0.1 && d.kept.size() < kMaxKept) {
             r.keptAt = s.t;
             d.kept.push_back(s);
@@ -556,6 +674,28 @@ void SetCourse(unsigned id, const std::vector<double>& gates, const std::vector<
     d.lap = normal;
     if (!d.lap.empty() && !d.first.empty() && d.lap.front() == d.first.back())
         d.lap.erase(d.lap.begin());
+    // A gate ridden through backwards somewhere in the laps (the way from the checkpoint before it to the one
+    // after against the way it faces): crossed either way. (Arlington's laps ride back over the start
+    // straight's first gate - it faces the way out of the start - so it was never crossed after the first
+    // lap: every lap "missed G4", invalid. The game counts it.)
+    const auto MarkEither = [&](const std::vector<int>& seq, bool round) {
+        const int n = static_cast<int>(seq.size());
+        const auto Valid = [&](int g) { return g >= 0 && static_cast<size_t>(g) < d.gates.size(); };
+        for (int i = 0; i < n; ++i) {
+            const int at = seq[static_cast<size_t>(i)];
+            const int before = i > 0 ? seq[static_cast<size_t>(i - 1)] : round ? seq[static_cast<size_t>(n - 1)] : at;
+            const int after = i + 1 < n ? seq[static_cast<size_t>(i + 1)] : round ? seq[0] : at;
+            if (before == after || !Valid(at) || !Valid(before) || !Valid(after))
+                continue;
+            Gate& g = d.gates[static_cast<size_t>(at)];
+            const Gate& a = d.gates[static_cast<size_t>(before)];
+            const Gate& b = d.gates[static_cast<size_t>(after)];
+            if ((b.cx - a.cx) * g.dx + (b.cz - a.cz) * g.dz < 0)
+                g.either = true;
+        }
+    };
+    MarkEither(d.first, false);
+    MarkEither(d.lap, true);
     const auto Apart = [&](int a, int b) {
         if (a < 0 || b < 0 || static_cast<size_t>(a) >= d.gates.size() || static_cast<size_t>(b) >= d.gates.size())
             return 0.0;
@@ -591,19 +731,82 @@ bool Places(std::vector<int>& out, unsigned& version)
     return true;
 }
 
+bool OwnPlace(int& place, int& of)
+{
+    Data& d = D();
+    std::unique_lock<std::mutex> hold(d.lock, std::try_to_lock);
+    static int heldPlace = 0, heldOf = 0;  // (busy counting: the last one)
+    if (hold.owns_lock()) {
+        heldPlace = heldOf = 0;
+        if (d.haveBoard && d.own >= 0 && static_cast<size_t>(d.own) < d.places.size()) {
+            heldPlace = d.places[static_cast<size_t>(d.own)];
+            for (int p : d.places)
+                heldOf += p > 0 ? 1 : 0;
+        }
+    }
+    place = heldPlace;
+    of = heldOf;
+    return place > 0;
+}
+
+void StatusText(const Board& b, char* out, size_t size)
+{
+    if (!out || size == 0)
+        return;
+    const auto Clock = [](double s, char* text, size_t n) {
+        const int whole = std::max(0, static_cast<int>(s));
+        snprintf(text, n, "%d:%02d", whole / 60, whole % 60);
+    };
+    char clock[16];
+    const char* lapWord = b.laps == 1 ? "LAP" : "LAPS";
+    switch (b.phase) {
+    case kFinished:
+        snprintf(out, size, "FINISHED");
+        return;
+    case kTimeUp:
+        if (b.toGo >= 2)
+            snprintf(out, size, "%d LAPS TO GO", b.toGo);
+        else
+            snprintf(out, size, b.toGo == 1 ? "LAST LAP" : "FINISH");
+        return;
+    case kRunning:
+        if (b.seconds > 0) {
+            Clock(std::ceil(b.seconds - b.clock), clock, sizeof clock);  // (counting down)
+            snprintf(out, size, "%s + %d %s", clock, b.laps, lapWord);
+        } else {
+            Clock(b.clock, clock, sizeof clock);
+            if (b.toGo == 1)
+                snprintf(out, size, "LAST LAP  %s", clock);
+            else if (b.laps > 0 && b.lap > 0)
+                snprintf(out, size, "LAP %d/%d  %s", b.lap, b.laps, clock);
+            else
+                snprintf(out, size, "%s", clock);
+        }
+        return;
+    default:
+        if (b.seconds > 0) {
+            Clock(b.seconds, clock, sizeof clock);
+            snprintf(out, size, "%s + %d %s", clock, b.laps, lapWord);
+        } else if (b.laps > 0) {
+            snprintf(out, size, "%d %s", b.laps, lapWord);
+        } else {
+            snprintf(out, size, "RACE");
+        }
+    }
+}
+
 bool Current(Board& out, unsigned& version)
 {
     Data& d = D();
     std::unique_lock<std::mutex> hold(d.lock, std::try_to_lock);
     if (!hold.owns_lock())
         return d.haveBoard.load() && version != 0;
-    if (!d.haveBoard)
-        return false;
+    // (Copied even with nothing to show: a new race's board in place of the last one's, its FINISHED gone.)
     if (version != d.version) {
         out = d.board;
         version = d.version;
     }
-    return true;
+    return d.haveBoard;
 }
 
 void TestReset()
@@ -624,6 +827,9 @@ void TestReset()
     d.kept.clear();
     d.board = Board{};
     d.places.clear();
+    d.seconds = 0;
+    d.dropAt = d.finishAt = d.clock = -1;
+    d.starts.clear();
     d.haveBoard = false;
     ++d.version;
 }

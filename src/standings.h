@@ -21,10 +21,11 @@ void Want(bool on);
 bool Wanted();
 
 // Another race in the recording (its serial: another each time it starts over): the riders' numbers and
-// names in its list, which of them is you (-1: watching), the laps the race is (0: not known).
+// names in its list, which of them is you (-1: watching), how long the race is: its time (seconds; 0: a
+// race of laps only) and its laps (with a time: the laps after it, "20 minutes + 1 lap"; 0: not known).
 // bikes: each rider's bike line from the header (its model, then its skins: "250sxf(2018)|...").
 void NewRace(unsigned serial, const std::vector<std::string>& numbers, const std::vector<std::string>& names,
-             const std::vector<std::string>& bikes, int own, int laps);
+             const std::vector<std::string>& bikes, int own, int laps, double seconds = 0.0);
 
 // The makers the board colours a rider's arrow by: the one its bike skin's name says (most ride the same
 // model - a KTM 250, a Husqvarna 450 - with another maker's skin), else the bike's model's.
@@ -52,10 +53,19 @@ struct Row {
     bool        you = false;
     int         slot = -1;     // which rider (its place in the recording's list): the same rider from board to board
     int         maker = 0;     // Maker: its bike's
+    bool        finished = false;  // over the line at the end: its place kept from there
 };
+// Where the race is (its clock from the gate dropping, as MX Simulator runs a race - from its own
+// recordings: the gate drops ~13.9 s into a race's recording; when its time is up the leader finishes the
+// lap it's on, then the laps after; everyone else finishes the next time over the line after the leader).
+enum Phase { kBeforeStart, kRunning, kTimeUp, kFinished };
 struct Board {
     int              lap = 0;   // the leader's lap (1 the first), 0 not started
-    int              laps = 0;  // the race's (0 not known)
+    int              laps = 0;  // the race's (0 not known): with a time, the laps after it
+    double           seconds = 0;   // the race's time (0: laps only)
+    double           clock = -1;    // seconds since the gate dropped (-1: not yet)
+    int              phase = kBeforeStart;
+    int              toGo = -1;     // the leader's laps to go, its own included (time up, or a race of laps; -1 not known)
     std::vector<Row> rows;      // the top ten (fewer when fewer have started)
 };
 // The board as it stands; false when there's nothing to show (no race counted). version: the caller's
@@ -63,6 +73,14 @@ struct Board {
 bool Current(Board& out, unsigned& version);
 // Every rider's place (by its slot: 1 the leader, 0 not counted yet), as Current.
 bool Places(std::vector<int>& out, unsigned& version);
+
+// Your place in the race (1 the leader) and of how many on the board's count; false when not known
+// (watching, or not counted yet).
+bool OwnPlace(int& place, int& of);
+
+// What the board's header says of the race: "14:32 + 1 LAP" (its time left, counting down), "2 LAPS TO GO",
+// "LAST LAP", "LAP 3/8  4:12", "FINISHED"; before the gate drops, the race's length ("20:00 + 1 LAP").
+void StatusText(const Board& board, char* out, size_t size);
 
 // For tests: everything forgotten.
 void TestReset();

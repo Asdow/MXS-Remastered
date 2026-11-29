@@ -59,6 +59,19 @@ int main(int argc, char** argv)
         const auto start = std::chrono::steady_clock::now();
         tilled::SetWorldSize(world);
         tilled::NewTrack();
+        // (Its heights, if there's a <out>\<track>.heights beside it: raw floats, (2^(n+1)+1) squared, world units -
+        // made from its terrain.png and terrain.hf: the rows let go on the steep as in the game.)
+        {
+            const int side = (2 << n) + 1;
+            std::vector<float> heights(static_cast<size_t>(side) * side);
+            FILE* in = nullptr;
+            const std::wstring name = paths::g_outFolder + std::filesystem::path(argv[a]).wstring() + L".heights";
+            if (_wfopen_s(&in, name.c_str(), L"rb") == 0 && in) {
+                if (fread(heights.data(), sizeof(float), heights.size(), in) == heights.size())
+                    tilled::SetHeightField(heights, side, side);
+                fclose(in);
+            }
+        }
         tilled::SetHeights((2 << n) + 1, low, high);
         tilled::TestPump();
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
