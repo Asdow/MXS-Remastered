@@ -263,6 +263,8 @@ struct Config {
     double menuOpacity      = 1.0;        // 0.2..1 how solid this menu is (all of it: panel, text, help)
     bool   fullscreenWindow = false;      // windowed mode: the window made borderless, covering its monitor
                                           // (a display choice: not part of the presets or DEFAULTS)
+    int    menuColor        = 0xCE121A;   // this menu's main colour (0xRRGGBB; red) and its second, dark one
+    int    menuDark         = 0x0E0E10;   // (black) - also the logo's flag and MXS. Display choices too.
 
     // [Other] sound mods: which engine sound packs are installed (see sound_packs.h). What's in the
     // game folder is what counts: read from it at startup, never from the ini, and not part of the

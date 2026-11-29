@@ -27,6 +27,7 @@
 #include <GL/gl.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -307,6 +308,16 @@ constexpr int kGlyphTop = kDiscY + kDiscSize + 64;
 // kFontLabel: a setting's name. kFontValue: its value (and the search box). kFontBody: the help.
 enum FontId { kFontTitle, kFontBody, kFontValue, kFontSmall, kFontTab, kFontButton, kFontSection, kFontLabel, kFontTimer, kFontBoard, kFontCount };
 
+// The menu's two colours (OTHER tab: Config::menuColor, menuDark), as the theme below uses them - and
+// the atlas, whose logo is drawn in them.
+struct ThemeRgb { int r, g, b; };
+ThemeRgb RgbOfHex(int rgb) { return { (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF }; }
+// The main colour; the second colour as picked (the gradients' far end: the tabs', the logo's); and the
+// panels' base, the second colour kept dark enough under white text.
+ThemeRgb g_themeMain{ 206, 18, 26 }, g_themeEnd{ 14, 14, 16 }, g_themeDark{ 14, 14, 16 };
+
+int ClampByte(double v) { return static_cast<int>(Clamp(v, 0.0, 255.0) + 0.5); }
+
 // The logo in the atlas, at the size it's drawn (kLogoHeight at the atlas's scale).
 struct AtlasImage {
     bool  valid = false;
@@ -317,6 +328,56 @@ constexpr float kLogoHeight = 32.0f;
 // The logo's "Remastered" as a white silhouette (the logo's alpha, nothing left of where it starts),
 // right under the logo in the atlas: what the light sweeping across it lights (LogoSweep).
 AtlasImage g_logoShine;
+// The flag and "MXS" (the logo's red), as two masks under those, drawn tinted (DrawLogo): all of it in the
+// second colour, then the main colour over it as strong as the red was bright - the red's own gradient
+// (bright at the top, dark at the bottom) between the menu's two colours. Left out of g_logo itself.
+AtlasImage g_logoRedAll, g_logoRedLit;
+// The reset icon (svgrepo's "reset", flipped left to right), white, drawn into the atlas at the size it's
+// shown (kResetIconSize at the atlas's scale), smooth-edged: beside the logo, at the atlas's right edge.
+AtlasImage g_resetIcon;
+constexpr float kResetIconSize = 24.0f;
+
+// Its strokes in its 21-unit box: a circle of radius 8 about (10.5, 10.5) from 30 degrees round over the
+// top, the left and the bottom back to the right (anticlockwise, y up), and a chevron at the gap - its
+// corner on the circle's start, its arms 4 units left and 4 up. Each pixel is covered as far as its 4 x 4
+// samples lie within half a stroke of them (round ends and joins, as the SVG's).
+void DrawResetIcon(std::vector<uint8_t>& atlas, int x, int y, int n)
+{
+    std::vector<float> pts;  // the polylines' points (x, y), a NaN pair between the two
+    constexpr int kArc = 64;
+    const float from = 0.5254f, to = 6.2832f;
+    for (int k = 0; k <= kArc; ++k) {
+        const float a = from + (to - from) * k / kArc;
+        pts.push_back(10.5f + 8.0f * std::cos(a));
+        pts.push_back(10.5f - 8.0f * std::sin(a));
+    }
+    const float nan = std::nanf("");
+    pts.insert(pts.end(), { nan, nan, 13.5f, 6.5f, 17.5f, 6.5f, 17.5f, 2.5f });
+    const float unit = n / 21.0f;                                  // pixels per unit
+    const float half = std::fmax(1.0f, unit) * 0.5f / unit * 1.25f;  // half a stroke, in units (at least ~1.25 px wide)
+    for (int py = 0; py < n; ++py)
+        for (int px = 0; px < n; ++px) {
+            int inside = 0;
+            for (int sy = 0; sy < 4; ++sy)
+                for (int sx = 0; sx < 4; ++sx) {
+                    const float X = (px + (sx + 0.5f) / 4.0f) / unit, Y = (py + (sy + 0.5f) / 4.0f) / unit;
+                    float best = 1e9f;
+                    for (size_t i = 0; i + 3 < pts.size(); i += 2) {
+                        const float ax = pts[i], ay = pts[i + 1], bx = pts[i + 2], by = pts[i + 3];
+                        if (std::isnan(ax) || std::isnan(bx))
+                            continue;
+                        const float dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+                        const float k = len2 > 0 ? Clamp(((X - ax) * dx + (Y - ay) * dy) / len2, 0.0f, 1.0f) : 0.0f;
+                        const float ex = X - (ax + dx * k), ey = Y - (ay + dy * k);
+                        best = std::fmin(best, ex * ex + ey * ey);
+                    }
+                    inside += best <= half * half ? 1 : 0;
+                }
+            uint8_t* out = &atlas[(static_cast<size_t>(y + py) * kAtlasSize + x + px) * 4];
+            out[0] = out[1] = out[2] = 255;
+            out[3] = static_cast<uint8_t>((inside * 255 + 8) / 16);
+        }
+}
 
 // The logo's PNG (logo_png.h), decoded once: RGBA, straight alpha.
 struct DecodedImage {
@@ -773,6 +834,50 @@ bool BuildAtlas(GLuint texture, float scale)
                 g_logoShine.u1 = static_cast<float>(1 + w) / kAtlasSize;
                 g_logoShine.v1 = static_cast<float>(shineTop + h) / kAtlasSize;
             }
+            // The flag and "MXS" as masks (g_logoRedAll, g_logoRedLit), under the shine's silhouette.
+            // The reset icon, at the right edge in the logo's rows (nothing else there).
+            g_resetIcon = AtlasImage{};
+            {
+                const int n = static_cast<int>(std::lround(kResetIconSize * scale));
+                const int ix = kAtlasSize - n - 1;
+                if (n >= 8 && n <= h && ix > w + 4) {
+                    DrawResetIcon(rgba, ix, logoTop, n);
+                    g_resetIcon.valid = true;
+                    g_resetIcon.w = g_resetIcon.h = static_cast<float>(n);
+                    g_resetIcon.u0 = static_cast<float>(ix) / kAtlasSize;
+                    g_resetIcon.v0 = static_cast<float>(logoTop) / kAtlasSize;
+                    g_resetIcon.u1 = static_cast<float>(ix + n) / kAtlasSize;
+                    g_resetIcon.v1 = static_cast<float>(logoTop + n) / kAtlasSize;
+                }
+            }
+            g_logoRedAll = g_logoRedLit = AtlasImage{};
+            const int allTop = shineTop + h + 2, litTop = allTop + h + 2;
+            if (litTop + h + 2 <= kAtlasSize) {
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < w; ++x) {
+                        uint8_t* p = &rgba[(static_cast<size_t>(logoTop + y) * kAtlasSize + 1 + x) * 4];
+                        uint8_t* all = &rgba[(static_cast<size_t>(allTop + y) * kAtlasSize + 1 + x) * 4];
+                        uint8_t* lit = &rgba[(static_cast<size_t>(litTop + y) * kAtlasSize + 1 + x) * 4];
+                        all[0] = all[1] = all[2] = lit[0] = lit[1] = lit[2] = 255;
+                        all[3] = lit[3] = 0;
+                        const int white = std::min(p[1], p[2]), red = p[0] - white;
+                        if (red < 24 || p[3] == 0)
+                            continue;
+                        all[3] = p[3];
+                        lit[3] = static_cast<uint8_t>(ClampByte(p[3] * std::min(1.0, red / 206.0)));
+                        p[3] = 0;  // (not in the logo itself)
+                    }
+                for (AtlasImage* m : { &g_logoRedAll, &g_logoRedLit }) {
+                    const int top = m == &g_logoRedAll ? allTop : litTop;
+                    m->valid = true;
+                    m->w = static_cast<float>(w);
+                    m->h = static_cast<float>(h);
+                    m->u0 = 1.0f / kAtlasSize;
+                    m->v0 = static_cast<float>(top) / kAtlasSize;
+                    m->u1 = static_cast<float>(1 + w) / kAtlasSize;
+                    m->v1 = static_cast<float>(top + h) / kAtlasSize;
+                }
+            }
         }
     }
 
@@ -781,7 +886,7 @@ bool BuildAtlas(GLuint texture, float scale)
     {
         int top = logoTop;
         if (g_logo.valid)
-            top = static_cast<int>(std::lround((g_logoShine.valid ? g_logoShine.v1 : g_logo.v1) * kAtlasSize)) + 2;
+            top = static_cast<int>(std::lround((g_logoRedLit.valid ? g_logoRedLit.v1 : g_logoShine.valid ? g_logoShine.v1 : g_logo.v1) * kAtlasSize)) + 2;
         if (DecodePng(kStandingsLogoPng, sizeof kStandingsLogoPng, g_standingsLogoImage)) {
             const int h = static_cast<int>(std::lround(kStandingsLogoHeight * scale));
             const int w = static_cast<int>(std::lround(static_cast<double>(h) * g_standingsLogoImage.w / g_standingsLogoImage.h));
@@ -803,7 +908,7 @@ bool BuildAtlas(GLuint texture, float scale)
         if (g_standingsLogo.valid)
             top = static_cast<int>(std::lround(g_standingsLogo.v1 * kAtlasSize)) + 2;
         else if (g_logo.valid)
-            top = static_cast<int>(std::lround((g_logoShine.valid ? g_logoShine.v1 : g_logo.v1) * kAtlasSize)) + 2;
+            top = static_cast<int>(std::lround((g_logoRedLit.valid ? g_logoRedLit.v1 : g_logoShine.valid ? g_logoShine.v1 : g_logo.v1) * kAtlasSize)) + 2;
         if (DecodePng(kStandingsLogoTotmPng, sizeof kStandingsLogoTotmPng, g_standingsLogoTotmImage)) {
             const int h = static_cast<int>(std::lround(kStandingsLogoTotmHeight * scale));
             const int w = static_cast<int>(std::lround(static_cast<double>(h) * g_standingsLogoTotmImage.w / g_standingsLogoTotmImage.h));
@@ -1038,29 +1143,76 @@ uint32_t Rgba(int r, int g, int b, float a)
 }
 uint32_t White(float a) { return Rgba(255, 255, 255, a); }
 uint32_t Gray(int level, float a = 1.0f) { return Rgba(level, level, level, a); }
-// Colour theme: black and red. Near-black panels with a red glow rising from the bottom left and a
-// red outline, red for whatever is on or selected, white text.
-const uint32_t kPanelColor = Rgba(14, 14, 16, 0.97f);
-const uint32_t kPanelSolid = Rgba(14, 14, 16, 1.0f);
-const uint32_t kBoxColor   = Rgba(8, 8, 10, 0.95f);       // the settings' box
-const uint32_t kBoxSolid   = Rgba(8, 8, 10, 1.0f);
-const uint32_t kAccent     = Rgba(206, 18, 26, 1.0f);    // on, selected, primary
-const uint32_t kAccentHot  = Rgba(236, 44, 50, 1.0f);
-const uint32_t kAccentDeep = Rgba(96, 6, 12, 1.0f);      // the far end of a red gradient
-const uint32_t kBorder     = Rgba(200, 16, 24, 0.95f);   // panel outline
+// Colour theme: by default black and red. Near-black panels with a red glow rising from the bottom left
+// and a red outline, red for whatever is on or selected, white text. The red and the black are the
+// menu's two colours (OTHER tab: Config::menuColor, menuDark): every red of the menu is drawn as that
+// red in the main colour (Accent), every near black as that black in the dark colour (Dark).
+// One of the default theme's reds (r well over g and b), in the main colour: as bright (r against the
+// theme's red, 206) and as washed toward white (g over the red's 18).
+uint32_t Accent(int r, int g, int b, float a)
+{
+    (void)b;
+    const double s = r / 206.0, w = Clamp((g - 18) / 237.0, 0.0, 1.0);
+    const auto C = [&](int m) { const double v = m * s; return ClampByte(v + (255.0 - v) * w); };
+    return Rgba(C(g_themeMain.r), C(g_themeMain.g), C(g_themeMain.b), a);
+}
+int AccentC(int r, int g, int b, int channel)
+{
+    const uint32_t c = Accent(r, g, b, 1.0f);
+    return static_cast<int>((c >> (8 * channel)) & 0xFF);
+}
+// One of the default theme's near blacks and dark greys, in the dark colour: shifted as black is.
+uint32_t Dark(int r, int g, int b, float a)
+{
+    return Rgba(ClampByte(r + g_themeDark.r - 14), ClampByte(g + g_themeDark.g - 14), ClampByte(b + g_themeDark.b - 16), a);
+}
+uint32_t kPanelColor, kPanelSolid, kBoxColor, kBoxSolid, kAccent, kAccentHot, kAccentDeep, kBorder, kTrack, kSection;
 const uint32_t kLine       = Rgba(255, 255, 255, 0.10f); // separators
 const uint32_t kOutline    = Rgba(118, 118, 124, 1.0f);  // idle outlines: value boxes, checkboxes
-const uint32_t kTrack      = Rgba(168, 16, 24, 1.0f);    // slider track
 const uint32_t kLabel      = Rgba(232, 232, 234, 1.0f);
 const uint32_t kDim        = Rgba(116, 116, 122, 1.0f);
-const uint32_t kSection    = Rgba(236, 38, 44, 1.0f);    // section headings
 const uint32_t kInfo       = Rgba(150, 150, 156, 1.0f);  // the readout under the settings
+// The theme's colours from the settings, once a frame.
+void ApplyTheme(const Config& cfg)
+{
+    g_themeMain = RgbOfHex(cfg.menuColor);
+    g_themeEnd = RgbOfHex(cfg.menuDark);
+    // (A light second colour still makes dark panels: scaled down to at most 48.)
+    const int most = std::max(g_themeEnd.r, std::max(g_themeEnd.g, g_themeEnd.b));
+    const double k = most > 48 ? 48.0 / most : 1.0;
+    g_themeDark = { ClampByte(g_themeEnd.r * k), ClampByte(g_themeEnd.g * k), ClampByte(g_themeEnd.b * k) };
+    kPanelColor = Dark(14, 14, 16, 0.97f);
+    kPanelSolid = Dark(14, 14, 16, 1.0f);
+    kBoxColor   = Dark(8, 8, 10, 0.95f);   // the settings' box
+    kBoxSolid   = Dark(8, 8, 10, 1.0f);
+    kAccent     = Accent(206, 18, 26, 1.0f);  // on, selected, primary
+    kAccentHot  = Accent(236, 44, 50, 1.0f);
+    // The far end of a gradient: the main colour most of the way to the dark one (red to near black).
+    kAccentDeep = Rgba(ClampByte(g_themeMain.r * 0.45 + g_themeEnd.r * 0.55), ClampByte(g_themeMain.g * 0.45 + g_themeEnd.g * 0.55),
+                       ClampByte(g_themeMain.b * 0.45 + g_themeEnd.b * 0.55), 1.0f);
+    kBorder     = Accent(200, 16, 24, 0.95f);  // panel outline
+    kTrack      = Accent(168, 16, 24, 1.0f);   // slider track
+    kSection    = Accent(236, 38, 44, 1.0f);   // section headings
+}
+const bool g_themeReady = (ApplyTheme(Config{}), true);
 
 void Quad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint32_t color)
 {
     const Vertex a{ x0, y0, u0, v0, color }, b{ x1, y0, u1, v0, color };
     const Vertex c{ x1, y1, u1, v1, color }, d{ x0, y1, u0, v1, color };
     g_batch.insert(g_batch.end(), { a, b, c, a, c, d });
+}
+
+// The menu's logo at (x, y), its flag and "MXS" in the menu's two colours (g_logoRedAll / Lit).
+void DrawLogo(float x, float y, float alpha)
+{
+    const auto Draw = [&](const AtlasImage& m, uint32_t color) {
+        if (m.valid)
+            Quad(x, y, x + m.w, y + m.h, m.u0, m.v0, m.u1, m.v1, color);
+    };
+    Draw(g_logo, White(alpha));
+    Draw(g_logoRedAll, Rgba(g_themeEnd.r, g_themeEnd.g, g_themeEnd.b, alpha));
+    Draw(g_logoRedLit, Rgba(g_themeMain.r, g_themeMain.g, g_themeMain.b, alpha));
 }
 
 // The same, leant over (italic): the top edge slant x its height further right than the bottom edge,
@@ -1348,7 +1500,7 @@ void Text(FontId font, float x, float y, const char* text, uint32_t color, float
 // ===========================================================================
 // Panel state, input and window subclass
 // ===========================================================================
-enum class RowKind { Slider, Toggle, Choice, Key, Pad };
+enum class RowKind { Slider, Toggle, Choice, Key, Pad, Colors };
 
 struct RowDef {
     int              tab;
@@ -1373,6 +1525,10 @@ struct RowDef {
     const char*      thirdText = nullptr;  // its third option
     const char*      fourthText = nullptr; // and fourth, if it has one
     const char*      fifthText = nullptr;  // and fifth
+    const char* const* names = nullptr;    // or a whole list (ChoiceList: a dropdown), nameCount long
+    int              nameCount = 0;
+    int Config::*    color = nullptr;      // Colors: two colours (0xRRGGBB), a gradient between them
+    int Config::*    color2 = nullptr;
     double Config::* sideNumber = nullptr; // Slider: what it sets instead with the helmet camera on a side mount
     double Config::* chestNumber = nullptr; // and on the chest mount
     bool             clock = false;          // Slider: hours, shown as a time of day (HH:MM)
@@ -1480,6 +1636,76 @@ RowDef Choice4(int tab, const char* section, const char* label, int Config::* op
     return def;
 }
 
+// Colours: hue (0..1), saturation, value <-> 0xRRGGBB.
+int HsvToHex(double h, double s, double v)
+{
+    h = (h - std::floor(h)) * 6.0;
+    const int i = static_cast<int>(h) % 6;
+    const double f = h - std::floor(h), p = v * (1 - s), q = v * (1 - s * f), u = v * (1 - s * (1 - f));
+    double r = v, g = u, b = p;
+    switch (i) {
+    case 1: r = q; g = v; b = p; break;
+    case 2: r = p; g = v; b = u; break;
+    case 3: r = p; g = q; b = v; break;
+    case 4: r = u; g = p; b = v; break;
+    case 5: r = v; g = p; b = q; break;
+    default: break;
+    }
+    const auto B = [](double c) { return static_cast<int>(std::lround(Clamp(c, 0.0, 1.0) * 255.0)); };
+    return B(r) << 16 | B(g) << 8 | B(b);
+}
+void HexToHsv(int rgb, double& h, double& s, double& v)
+{
+    const double r = ((rgb >> 16) & 0xFF) / 255.0, g = ((rgb >> 8) & 0xFF) / 255.0, b = (rgb & 0xFF) / 255.0;
+    const double most = std::max(r, std::max(g, b)), least = std::min(r, std::min(g, b)), d = most - least;
+    v = most;
+    s = most > 0 ? d / most : 0;
+    if (d <= 0)
+        return;  // (grey: the hue as it was)
+    h = most == r ? (g - b) / d : most == g ? 2 + (b - r) / d : 4 + (r - g) / d;
+    h /= 6.0;
+    if (h < 0)
+        h += 1.0;
+}
+uint32_t RgbaOfHex(int rgb, float a = 1.0f) { return Rgba((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, a); }
+
+// Two colours (0xRRGGBB), shown as a gradient between two swatches; a click on one picks it (ColorPicker).
+RowDef ColorsRow(int tab, const char* section, const char* label, int Config::* first, int Config::* second)
+{
+    RowDef def = Choice(tab, section, label, nullptr, "", "");
+    def.kind = RowKind::Colors;
+    def.color = first;
+    def.color2 = second;
+    return def;
+}
+
+// A choice from a list, in a dropdown.
+RowDef ChoiceList(int tab, const char* section, const char* label, int Config::* option, const char* const* names, int count)
+{
+    RowDef def = Choice(tab, section, label, nullptr, names[0], names[1]);
+    def.option = option;
+    def.names = names;
+    def.nameCount = count;
+    def.dropdown = true;
+    return def;
+}
+
+// A choice's options, by name.
+std::vector<const char*> OptionNames(const RowDef& d)
+{
+    if (d.names)
+        return std::vector<const char*>(d.names, d.names + d.nameCount);
+    std::vector<const char*> names{ d.offText, d.onText };
+    if (d.option) {
+        for (const char* more : { d.thirdText, d.fourthText, d.fifthText }) {
+            if (!more)
+                break;
+            names.push_back(more);
+        }
+    }
+    return names;
+}
+
 RowDef Choice5(int tab, const char* section, const char* label, int Config::* option, const char* first,
                const char* second, const char* third, const char* fourth, const char* fifth)
 {
@@ -1511,8 +1737,8 @@ RowDef PadRow(int tab, const char* section, const char* label, int Config::* con
     return def;
 }
 
-const char* const kTabs[] = { "FIRST PERSON", "LOOK", "GRAPHICS", "WEATHER", "REPLAY", "KEYBINDS", "SOUNDS", "OTHER", "SETUPS" };
-constexpr int kTabFirstPerson = 0, kTabLook = 1, kTabGraphics = 2, kTabWeather = 3, kTabReplay = 4, kTabKeybinds = 5,
+const char* const kTabs[] = { "GAMEPLAY", "FIRST PERSON", "GRAPHICS", "WEATHER", "REPLAY", "KEYBINDS", "SOUNDS", "OTHER", "SETUPS" };
+constexpr int kTabGameplay = 0, kTabFirstPerson = 1, kTabGraphics = 2, kTabWeather = 3, kTabReplay = 4, kTabKeybinds = 5,
               kTabSounds = 6, kTabOther = 7, kTabSetups = 8;  // (SETUPS: no rows of its own - the game's setups, setups.h)
 constexpr int kTabCount = static_cast<int>(sizeof kTabs / sizeof kTabs[0]);
 // Preset codes (config.cpp) number their tab themselves - 0 the first person camera's, 1 the
@@ -1585,24 +1811,6 @@ const RowDef kRows[] = {
               "corner is going, so it turns in sooner as a corner tightens and comes back to straight "
               "ahead sooner as it opens up on the exit.")
         .Locked(),
-    Toggle(kTabLook,        "LOOKING AROUND",  "Controller look",      &Config::controllerLook)
-        .Help("Look around with a controller: the d-pad's left / right to look sideways and down to "
-              "look behind, unless you bind other buttons, paddles or stick directions on the KEYBINDS "
-              "tab. Release to look ahead again. It works with the First person mod off too: then it "
-              "only turns the game's own camera (not in replays)."),
-    Slider(kTabLook,        nullptr,           "Side look angle",      &Config::lookSideDeg,      30.0,   90.0, 1.0, 1.0,   0, "\xB0")
-        .Help("How far the head turns when looking left / right with the controller."),
-    Slider(kTabLook,        nullptr,           "Turn speed",           &Config::lookTurnSpeed,    2.0,   40.0, 1.0, 1.0,   0, "")
-        .Help("How quickly the head turns to look left / right / back and ahead again. Higher is "
-              "faster: 12 turns 90\xB0 in about a quarter of a second, 40 is nearly instant."),
-    Slider(kTabLook,        nullptr,           "Sideways: forward",    &Config::lookSideForward,  -1.0,  1.0,  0.01, 1.0,   2, " m", nullptr, true)
-        .Help("Custom camera: moves your eyes forward (+) or back (-) while looking left / right."),
-    Slider(kTabLook,        nullptr,           "Sideways: height",     &Config::lookSideHeight,   -1.0,  1.0,  0.01, 1.0,   2, " m", nullptr, true)
-        .Help("Custom camera: moves your eyes up (+) or down (-) while looking left / right."),
-    Slider(kTabLook,        nullptr,           "Back: forward",        &Config::lookBackForward,  -1.0,  1.0,  0.01, 1.0,   2, " m", nullptr, true)
-        .Help("Custom camera: moves your eyes forward (+) or back (-) while looking back."),
-    Slider(kTabLook,        nullptr,           "Back: height",         &Config::lookBackHeight,   -1.0,  1.0,  0.01, 1.0,   2, " m", nullptr, true)
-        .Help("Custom camera: moves your eyes up (+) or down (-) while looking back."),
     Slider(kTabFirstPerson, "IN THE AIR",      "Looseness",            &Config::airLooseness,     0.0,   1.0,  0.01, 100.0, 0, "%", "Off")
         .Help("In the air only: the view keeps pointing forward while the bike swings left / right "
               "(scrubs, whips), by up to 15\xB0 x this. Off follows the bike tightly.")
@@ -1632,9 +1840,12 @@ const RowDef kRows[] = {
     // ======== GRAPHICS ========
     Toggle(kTabGraphics, "SHADERS",         "Shaders",              &Config::shaders)
         .Help("Turns every effect on this tab on or off (its key is on the KEYBINDS tab). Off is the game "
-              "exactly as it looks without the mod.")
-        .Col(0),
-    Slider(kTabGraphics, "TIME OF DAY",     "Time of day",          &Config::timeOfDay,        -1.0,  24.0,  0.25,   1.0,    0, "", "Game")
+              "exactly as it looks without the mod (the fullscreen window stays as it is)."),
+    Toggle(kTabGraphics, nullptr,           "Fullscreen window",            &Config::fullscreenWindow)
+        .Help("With the game in windowed mode, makes its window cover the whole screen with no border "
+              "(borderless fullscreen): Alt+Tab stays instant. Off puts the window back as it was. "
+              "Shared by all the presets, and on with the shaders off too."),
+    Slider(kTabGraphics, "LIGHTING",     "Time of day",          &Config::timeOfDay,        -1.0,  24.0,  0.25,   1.0,    0, "", "Game")
         .Clock()
         .Help("Sets the hour: the sun moves across the sky, sunsets turn the light orange, and at "
               "night the sky fills with stars and a moon lights the track. Game keeps the game's "
@@ -1645,6 +1856,13 @@ const RowDef kRows[] = {
     Slider(kTabGraphics, nullptr,           "Night brightness",     &Config::nightBrightness,  0.0,   2.0,   0.05,   100.0,  0, "%")
         .Help("How much the moon lights the track at night. Lower is darker (the headlight stands "
               "out more), 0% is pitch black."),
+    Slider(kTabGraphics, nullptr,            "Sun rays",             &Config::sunRays,          0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
+        .Help("Light shafts from the sun when it's on screen."),
+    Slider(kTabGraphics, nullptr,           "Bloom",                &Config::bloom,            0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
+        .Help("A soft glow around bright parts of the picture: the sky, the sun, white plastics."),
+    Toggle(kTabGraphics, nullptr,           "Hide game flare",      &Config::hideGameFlare)
+        .Help("With a time of day set, hides the game's own lens flare: it stays where the game's "
+              "sun is, so at night it would glare out of the dark sky."),
     Slider(kTabGraphics, "HEADLIGHT",       "Headlight",            &Config::headlight,        0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
         .Help("A headlight on your bike's front plate that lights the track ahead when the time of "
               "day makes it dark. It turns with the bike, not your head."),
@@ -1660,23 +1878,21 @@ const RowDef kRows[] = {
     Toggle(kTabGraphics, nullptr,           "Every bike's headlight", &Config::headlightEveryBike)
         .Help("A headlight on every bike around you too, not just yours: any model, found by its "
               "wheels once it has ridden a moment. The nearest bikes' are drawn."),
-    Slider(kTabGraphics, "GLOW",            "Sun rays",             &Config::sunRays,          0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
-        .Help("Light shafts from the sun when it's on screen."),
-    Slider(kTabGraphics, nullptr,           "Bloom",                &Config::bloom,            0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
-        .Help("A soft glow around bright parts of the picture: the sky, the sun, white plastics."),
-    Toggle(kTabGraphics, nullptr,           "Hide game flare",      &Config::hideGameFlare)
-        .Help("With a time of day set, hides the game's own lens flare: it stays where the game's "
-              "sun is, so at night it would glare out of the dark sky."),
     Slider(kTabGraphics, "SHADOWS",         "Shadows",              &Config::shadows,          0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
         .Help("Real-time sun shadows from bikes, riders, trees and track objects. Fades out at night "
-              "(the moon casts faint ones).")
-        .Col(1),
+              "(the moon casts faint ones)."),
     Toggle(kTabGraphics, nullptr,           "Detailed shadows",     &Config::shadowMap)
         .Help("Draws bikes, riders and objects again from the sun for full, sharp shadows, even from "
               "things off screen. Off uses cheaper screen-space shadows only."),
     Slider(kTabGraphics, nullptr,           "Shadow distance",      &Config::shadowDistance,   5.0,   200.0, 1.0,    1.0,    0, " m")
         .Help("Detailed shadows: how far around you they reach. Shadows near you stay sharp at any "
               "distance; the far ones get softer the further it goes. Further costs some speed."),
+    Choice3(kTabGraphics, nullptr,          "Shadow resolution",    &Config::shadowResolution, "2048", "4096", "8192")
+        .Help("Detailed shadows: how sharp they are, near and far. Higher is sharper, at the cost of "
+              "graphics memory and speed (8192 is for high-end graphics cards)."),
+    Slider(kTabGraphics, nullptr,           "Shadow softness",      &Config::shadowSoftness,   0.0,   1.0,   0.01,   100.0,  0, "%", "Crisp")
+        .Help("Detailed shadows: how soft their edges are. Lower is crisper; higher smooths the steps a "
+              "low sun can leave along shadows on berms and slopes. No cost either way."),
     Toggle(kTabGraphics, nullptr,           "Bike & rider shadows", &Config::shadowBikes)
         .Help("Detailed shadows: bikes and riders cast them - yours and everyone else's."),
     Toggle(kTabGraphics, nullptr,           "Object shadows",       &Config::shadowObjects)
@@ -1685,6 +1901,23 @@ const RowDef kRows[] = {
     Toggle(kTabGraphics, nullptr,           "Ground shading",       &Config::shadowGround)
         .Help("Detailed shadows: the ground turned away from the sun (berm faces, the back of jumps) is "
               "shaded. No cost either way."),
+    Slider(kTabGraphics, nullptr,           "Contact shadows",      &Config::shadowLength,     1.0,   20.0,  0.5,    1.0,    1, " m")
+        .Help("Screen-space shadows: how far they reach from what casts them. They add shadows from "
+              "the ground's own shape (ruts, jumps)."),
+    Slider(kTabGraphics, nullptr,           "Ambient occlusion",    &Config::ambientOcclusion, 0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
+        .Help("Soft contact shadows in ruts, corners and under the bikes, where light can't reach."),
+    Choice4(kTabGraphics, "GROUND & DIRT", "Dirt texture",         &Config::dirtTexture, "DEFAULT", "HARDPACK", "MULCHY", "ROCKY")
+        .Help("The ground's texture. DEFAULT: Dirt detail's own (below). HARDPACK: firm, crumbly dirt with "
+              "pebbles and small clods. MULCHY: a dark mulch mat of shredded bark fibres, with bright reddish "
+              "slivers through it. ROCKY: gritty brown soil with small stones scattered well apart. Hardpack, "
+              "Mulchy and Rocky also reach five times further out, catch the sun more strongly, and lay patches "
+              "of lighter, drier and darker, damper ground across the track. All build on Dirt detail; Hardpack "
+              "costs about what Dirt detail alone always did, Mulchy and Rocky a little more."),
+    Slider(kTabGraphics, nullptr,           "Dirt detail",          &Config::dirtDetail,       0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
+        .Help("Adds fine high-resolution grain, pebbles and clods to the track surface up close, "
+              "lit by the sun. Only on the ground, never on bikes or riders."),
+    Slider(kTabGraphics, nullptr,           "Detail size",          &Config::dirtScale,        0.5,   2.0,   0.05,   1.0,    2, "x")
+        .Help("How big the dirt detail's grains and pebbles are."),
     Slider(kTabGraphics, nullptr,           "Dirt brightness",      &Config::groundBrightness, 1.0,   3.0,   0.05,   100.0,  0, "%", "Normal")
         .Help("Brightens only the ground, its dark places the most: berm faces and ruts in deep shade. Sand gets less, so it doesn't go white. Bikes, "
               "riders, objects and the sky stay as they are."),
@@ -1700,45 +1933,7 @@ const RowDef kRows[] = {
               "from riding: your own, and everyone else's when the game's Record Demo setting is on. They fill "
               "in as the track is ridden (a lap or so); dirt nobody has ridden yet is just churned. Sand and grass "
               "stay as they are."),
-    Choice3(kTabGraphics, nullptr,          "Shadow resolution",    &Config::shadowResolution, "2048", "4096", "8192")
-        .Help("Detailed shadows: how sharp they are, near and far. Higher is sharper, at the cost of "
-              "graphics memory and speed (8192 is for high-end graphics cards)."),
-    Slider(kTabGraphics, nullptr,           "Shadow softness",      &Config::shadowSoftness,   0.0,   1.0,   0.01,   100.0,  0, "%", "Crisp")
-        .Help("Detailed shadows: how soft their edges are. Lower is crisper; higher smooths the steps a "
-              "low sun can leave along shadows on berms and slopes. No cost either way."),
-    Slider(kTabGraphics, nullptr,           "Contact shadows",      &Config::shadowLength,     1.0,   20.0,  0.5,    1.0,    1, " m")
-        .Help("Screen-space shadows: how far they reach from what casts them. They add shadows from "
-              "the ground's own shape (ruts, jumps)."),
-    Slider(kTabGraphics, nullptr,           "Ambient occlusion",    &Config::ambientOcclusion, 0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
-        .Help("Soft contact shadows in ruts, corners and under the bikes, where light can't reach."),
-    Choice3(kTabGraphics, "ANTI-ALIASING",   "Anti-aliasing",        &Config::antiAliasing, "OFF", "FXAA", "HIGH")
-        .Help("Smooths jagged edges (FXAA). HIGH follows long edges further for cleaner lines at "
-              "a slightly higher cost."),
-    Slider(kTabGraphics, nullptr,           "Sharpen",              &Config::sharpen,          0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
-        .Help("Brings back fine detail, more where the picture is soft. Pairs well with anti-aliasing."),
-    Slider(kTabGraphics, "TEXTURES",        "Anisotropic filter",   &Config::anisotropy,       1.0,   16.0,  1.0,    1.0,    0, "x", "Off")
-        .Help("Keeps textures sharp when you look along them at a low angle: the track ahead, "
-              "the ruts in the distance. 16x is the sharpest."),
-    Toggle(kTabGraphics, nullptr,           "Trilinear filtering",  &Config::trilinear)
-        .Help("Blends between texture detail levels, so there are no visible lines where the "
-              "ground's texture changes sharpness."),
-    Slider(kTabGraphics, nullptr,           "Texture LOD bias",     &Config::textureLodBias,   -2.0,  0.0,   0.05,   1.0,    2, "")
-        .Help("Below 0 uses sharper texture detail further away. Too low shimmers in motion; "
-              "-0.5 is a good start with 16x anisotropic."),
-    Choice4(kTabGraphics, "GROUND & TIRES", "Dirt texture",         &Config::dirtTexture, "DEFAULT", "HARDPACK", "MULCHY", "ROCKY")
-        .Help("The ground's texture. DEFAULT: Dirt detail's own (below). HARDPACK: firm, crumbly dirt with "
-              "pebbles and small clods. MULCHY: a dark mulch mat of shredded bark fibres, with bright reddish "
-              "slivers through it. ROCKY: gritty brown soil with small stones scattered well apart. Hardpack, "
-              "Mulchy and Rocky also reach five times further out, catch the sun more strongly, and lay patches "
-              "of lighter, drier and darker, damper ground across the track. All build on Dirt detail; Hardpack "
-              "costs about what Dirt detail alone always did, Mulchy and Rocky a little more.")
-        .Col(2),
-    Slider(kTabGraphics, nullptr,           "Dirt detail",          &Config::dirtDetail,       0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
-        .Help("Adds fine high-resolution grain, pebbles and clods to the track surface up close, "
-              "lit by the sun. Only on the ground, never on bikes or riders."),
-    Slider(kTabGraphics, nullptr,           "Detail size",          &Config::dirtScale,        0.5,   2.0,   0.05,   1.0,    2, "x")
-        .Help("How big the dirt detail's grains and pebbles are."),
-    Slider(kTabGraphics, nullptr,           "Tire marks",           &Config::tireMarks,        0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
+    Slider(kTabGraphics, "TIRE MARKS & ROOST",           "Tire marks",           &Config::tireMarks,        0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
         .Help("Your tires dig ruts in the dirt behind you: packed, darker dirt with the knobs' "
               "imprint and loose clods along the edges. They stay on the track for about 160 m "
               "around you, and come back exactly as you made them whenever you return to a spot "
@@ -1751,17 +1946,6 @@ const RowDef kRows[] = {
         .Help("How far back along your ride the tire marks are remembered. "
               "A cache of 40 000 is ~11 minutes of riding at 60fps"
               "The cache size doesn't effect FPS, it only changes how much memory is used"),
-    Slider(kTabGraphics, nullptr,           "Tire dirt",            &Config::tireDirt,         0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
-        .Help("Mud caked on your tires, in clumps that turn with the wheels, lit by the sun."),
-    Slider(kTabGraphics, nullptr,           "Bike dirt",            &Config::bikeDirt,         0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
-        .Help("Mud and dust on your own bike: a dusty film and splatter at first, then caked mud on the "
-              "lower half - the engine, swingarm, fork legs, the fenders' undersides - thickest where the "
-              "wheels throw it, and at 100% most of the bike covered. Only your bike, never anyone else's. "
-              "Your tires have their own setting (Tire dirt)."),
-    Slider(kTabGraphics, nullptr,           "Rider dirt",           &Config::riderDirt,        0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
-        .Help("Mud and dust on your own rider's gear: caked on the boots and shins, splatter up the "
-              "knees and the front of the pants, a dusting on the jersey and gloves - more of all of it "
-              "as it goes up. Only your rider, never anyone else's."),
     Slider(kTabGraphics, nullptr,           "Roost",                &Config::roost,            0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
         .Help("The dirt your rear tire throws: dark clods flying back in arcs and a sheet of dust "
               "behind you, most when you're on the gas and sliding through turns, thrown out of the "
@@ -1778,6 +1962,17 @@ const RowDef kRows[] = {
         .Help("Tire marks and tire dirt on every bike around you in a lobby or a replay, not just yours: "
               "any model, found by its wheels turning. Their ruts are pressed where the ground under "
               "them is on screen, out to about 100 m."),
+    Slider(kTabGraphics, "MUD",           "Tire dirt",            &Config::tireDirt,         0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
+        .Help("Mud caked on your tires, in clumps that turn with the wheels, lit by the sun."),
+    Slider(kTabGraphics, nullptr,           "Bike dirt",            &Config::bikeDirt,         0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
+        .Help("Mud and dust on your own bike: a dusty film and splatter at first, then caked mud on the "
+              "lower half - the engine, swingarm, fork legs, the fenders' undersides - thickest where the "
+              "wheels throw it, and at 100% most of the bike covered. Only your bike, never anyone else's. "
+              "Your tires have their own setting (Tire dirt)."),
+    Slider(kTabGraphics, nullptr,           "Rider dirt",           &Config::riderDirt,        0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
+        .Help("Mud and dust on your own rider's gear: caked on the boots and shins, splatter up the "
+              "knees and the front of the pants, a dusting on the jersey and gloves - more of all of it "
+              "as it goes up. Only your rider, never anyone else's."),
     Slider(kTabGraphics, "COLOR",           "Brightness",           &Config::exposure,         -2.0,  2.0,   0.05,   1.0,    2, " EV")
         .Help("Overall exposure. +1 EV is twice as bright, -1 EV half."),
     Slider(kTabGraphics, nullptr,           "Contrast",             &Config::contrast,         -0.5,  0.5,   0.01,   100.0,  0, "%")
@@ -1795,6 +1990,20 @@ const RowDef kRows[] = {
     Slider(kTabGraphics, nullptr,           "Focus distance",       &Config::dofFocus,         0.0,   100.0, 0.5,    1.0,    1, " m", "Auto")
         .Help("Where depth of field focuses. Auto focuses on the middle of the screen, easing "
               "between distances like an eye."),
+    Choice3(kTabGraphics, "IMAGE QUALITY",   "Anti-aliasing",        &Config::antiAliasing, "OFF", "FXAA", "HIGH")
+        .Help("Smooths jagged edges (FXAA). HIGH follows long edges further for cleaner lines at "
+              "a slightly higher cost."),
+    Slider(kTabGraphics, nullptr,           "Sharpen",              &Config::sharpen,          0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
+        .Help("Brings back fine detail, more where the picture is soft. Pairs well with anti-aliasing."),
+    Slider(kTabGraphics, nullptr,        "Anisotropic filter",   &Config::anisotropy,       1.0,   16.0,  1.0,    1.0,    0, "x", "Off")
+        .Help("Keeps textures sharp when you look along them at a low angle: the track ahead, "
+              "the ruts in the distance. 16x is the sharpest."),
+    Toggle(kTabGraphics, nullptr,           "Trilinear filtering",  &Config::trilinear)
+        .Help("Blends between texture detail levels, so there are no visible lines where the "
+              "ground's texture changes sharpness."),
+    Slider(kTabGraphics, nullptr,           "Texture LOD bias",     &Config::textureLodBias,   -2.0,  0.0,   0.05,   1.0,    2, "")
+        .Help("Below 0 uses sharper texture detail further away. Too low shimmers in motion; "
+              "-0.5 is a good start with 16x anisotropic."),
     // ======== REPLAY ========
     Toggle(kTabReplay, "GOPRO CAMERAS",    "GoPro cameras",        &Config::replayCameras)
         .Help("In replays and races you watch, with the game's camera in first person: a GoPro on the "
@@ -1838,6 +2047,69 @@ const RowDef kRows[] = {
         .Help("How high above the rider the camera sits."),
     Slider(kTabReplay, nullptr,           "Pitch",                &Config::replayPitchDeg,   -10.0, 45.0,  0.5,    1.0,    1, "\xB0")
         .Help("How far the camera looks down. Negative looks up."),
+    // ======== GAMEPLAY ========
+    Toggle(kTabGameplay, "HUD",           "Hide HUD",                  &Config::hideHud)
+        .Help("Hides the game's HUD (timing, positions, chat) while you ride, spectate or watch a "
+              "replay, for a clean view. Open the game's menu (Esc) and it's all there as usual; "
+              "close it and the HUD goes again. Never hidden in the game's menus."),
+    Toggle(kTabGameplay, nullptr,          "Hide cursor",               &Config::hideCursor)
+        .Help("Hides the game's mouse cursor while you ride or watch a replay. It comes back as soon "
+              "as you move the mouse, and is never hidden in the game's menus."),
+    Toggle(kTabGameplay, nullptr,          "Dab indicator",             &Config::dabIndicator)
+        .Help("Shows at the bottom right, next to the speedometer, whether your rider is standing or "
+              "sitting: a red rider standing on the bike, or a green one sitting with a foot down while "
+              "you hold the game's Sit/Dab key. Follows the game's own settings: your Sit/Dab key or "
+              "button and Dab When Stopped. Turning it on asks whether the game's Sticky Sit/Dab is on "
+              "(turn it off and on again to change your answer)."),
+    Toggle(kTabGameplay, "RACE",          "Lap timer",                 &Config::lapTimer)
+        .Help("A lap timer, timed by the mod from the track's own timing gates: the lap, the timing gate "
+              "you've passed (G 7/38), this lap's time, and beside it the live gap to your best lap at that "
+              "gate (green ahead, red behind). PACE is the time this lap is heading for (your best plus the "
+              "gap), BEST your best this session. The first lap runs from leaving the start gate. Laps that "
+              "miss a gate don't count as a best (the G turns amber). Move the mouse over it: drag it to "
+              "move it, drag its corner to resize it, and click the pin beside it to pin it where it is "
+              "(click again to unpin)."),
+    Toggle(kTabGameplay, nullptr,          "Standings",                 &Config::standings)
+        .Help("The race's top ten, as on TV: each rider's place, number, name and how many seconds behind the "
+              "leader (at the last timing gate both have passed; a lapped rider shows the laps down), with the "
+              "leader's lap. Counted by the mod from the track's own timing gates and the replay the game "
+              "records while you play - so the game's Record Demo setting has to be on, and it starts once the "
+              "track is known (riding through a few of its timing gates, or sitting in its start gate). Move "
+              "the mouse over it: drag it to move it, drag its bottom right corner to resize it, the pin "
+              "beside it pins it."),
+    Choice3(kTabGameplay, nullptr,         "Standings skin",            &Config::standingsSkin, "DEFAULT", "MONSTER SX", "TOP OF THE MOTO").Dropdown().Child()
+        .Help("How the standings look. DEFAULT: see-through, no logos - just the riders over the race. MONSTER "
+              "SX: the Monster Energy Supercross broadcast's look, with its logo - for streaming races. TOP OF "
+              "THE MOTO: black and red, the Top of the Moto Media logo over it."),
+    Toggle(kTabGameplay, "GAMER TAGS",     "Gamer tags",                &Config::gamerTags)
+        .Help("The other riders' names over their heads, online and off. They come from the replay the game "
+              "records while you play, so the game's own Record Demo setting has to be on. Hidden behind "
+              "hills and objects like anything else. A rider's name shows once the race has loaded everyone."),
+    Slider(kTabGameplay, nullptr,          "Tag distance",              &Config::gamerTagDistance, 10.0,  150.0, 5.0,    1.0,  0, " m")
+        .Help("How far away riders' names still show."),
+    Slider(kTabGameplay, nullptr,          "Tag size",                  &Config::gamerTagSize,     0.5,   2.0,   0.05,   100.0,  0, "%")
+        .Help("How big the names are. They get smaller with distance."),
+    Toggle(kTabGameplay, nullptr,          "Race position",             &Config::gamerTagPlace)
+        .Help("Each rider's place in the race in front of their name, counted from the track's timing gates "
+              "as the standings are (it shows once the track is known and the riders have crossed a gate)."),
+    Toggle(kTabGameplay,    "LOOKING AROUND",  "Controller look",      &Config::controllerLook)
+        .Help("Look around with a controller: the d-pad's left / right to look sideways and down to "
+              "look behind, unless you bind other buttons, paddles or stick directions on the KEYBINDS "
+              "tab. Release to look ahead again. It works with the First person mod off too: then it "
+              "only turns the game's own camera (not in replays)."),
+    Slider(kTabGameplay,    nullptr,           "Side look angle",      &Config::lookSideDeg,      30.0,   90.0, 1.0, 1.0,   0, "\xB0")
+        .Help("How far the head turns when looking left / right with the controller."),
+    Slider(kTabGameplay,    nullptr,           "Turn speed",           &Config::lookTurnSpeed,    2.0,   40.0, 1.0, 1.0,   0, "")
+        .Help("How quickly the head turns to look left / right / back and ahead again. Higher is "
+              "faster: 12 turns 90\xB0 in about a quarter of a second, 40 is nearly instant."),
+    Slider(kTabGameplay,    nullptr,           "Sideways: forward",    &Config::lookSideForward,  -1.0,  1.0,  0.01, 1.0,   2, " m", nullptr, true)
+        .Help("Custom camera: moves your eyes forward (+) or back (-) while looking left / right."),
+    Slider(kTabGameplay,    nullptr,           "Sideways: height",     &Config::lookSideHeight,   -1.0,  1.0,  0.01, 1.0,   2, " m", nullptr, true)
+        .Help("Custom camera: moves your eyes up (+) or down (-) while looking left / right."),
+    Slider(kTabGameplay,    nullptr,           "Back: forward",        &Config::lookBackForward,  -1.0,  1.0,  0.01, 1.0,   2, " m", nullptr, true)
+        .Help("Custom camera: moves your eyes forward (+) or back (-) while looking back."),
+    Slider(kTabGameplay,    nullptr,           "Back: height",         &Config::lookBackHeight,   -1.0,  1.0,  0.01, 1.0,   2, " m", nullptr, true)
+        .Help("Custom camera: moves your eyes up (+) or down (-) while looking back."),
     // ======== KEYBINDS ========
     KeyRow(kTabKeybinds, "KEYBINDS",       "Open / close this menu",    &Config::menuKey)
         .Help("Opens and closes this menu. Click the key, then press the new one. Esc cancels."),
@@ -1861,55 +2133,6 @@ const RowDef kRows[] = {
               "to another button in the Xbox Accessories app; other controllers' paddles work when they "
               "show up as buttons of their own."),
     // ======== OTHER ========
-    Toggle(kTabOther, "WHILE RIDING",   "Hide HUD",                  &Config::hideHud)
-        .Help("Hides the game's HUD (timing, positions, chat) while you ride, spectate or watch a "
-              "replay, for a clean view. Open the game's menu (Esc) and it's all there as usual; "
-              "close it and the HUD goes again. Never hidden in the game's menus.")
-        .Col(0),
-    Toggle(kTabOther, nullptr,          "Hide cursor",               &Config::hideCursor)
-        .Help("Hides the game's mouse cursor while you ride or watch a replay. It comes back as soon "
-              "as you move the mouse, and is never hidden in the game's menus."),
-    Toggle(kTabOther, nullptr,          "Dab indicator",             &Config::dabIndicator)
-        .Help("Shows at the bottom right, next to the speedometer, whether your rider is standing or "
-              "sitting: a red rider standing on the bike, or a green one sitting with a foot down while "
-              "you hold the game's Sit/Dab key. Follows the game's own settings: your Sit/Dab key or "
-              "button and Dab When Stopped. Turning it on asks whether the game's Sticky Sit/Dab is on "
-              "(turn it off and on again to change your answer)."),
-    Toggle(kTabOther, nullptr,          "Lap timer",                 &Config::lapTimer)
-        .Help("A lap timer, timed by the mod from the track's own timing gates: the lap, the timing gate "
-              "you've passed (G 7/38), this lap's time, and beside it the live gap to your best lap at that "
-              "gate (green ahead, red behind). PACE is the time this lap is heading for (your best plus the "
-              "gap), BEST your best this session. The first lap runs from leaving the start gate. Laps that "
-              "miss a gate don't count as a best (the G turns amber). Move the mouse over it: drag it to "
-              "move it, drag its corner to resize it, and click the pin beside it to pin it where it is "
-              "(click again to unpin)."),
-    Toggle(kTabOther, nullptr,          "Standings",                 &Config::standings)
-        .Help("The race's top ten, as on TV: each rider's place, number, name and how many seconds behind the "
-              "leader (at the last timing gate both have passed; a lapped rider shows the laps down), with the "
-              "leader's lap. Counted by the mod from the track's own timing gates and the replay the game "
-              "records while you play - so the game's Record Demo setting has to be on, and it starts once the "
-              "track is known (riding through a few of its timing gates, or sitting in its start gate). Move "
-              "the mouse over it: drag it to move it, drag its bottom right corner to resize it, the pin "
-              "beside it pins it."),
-    Choice3(kTabOther, nullptr,         "Standings skin",            &Config::standingsSkin, "DEFAULT", "MONSTER SX", "TOP OF THE MOTO").Dropdown().Child()
-        .Help("How the standings look. DEFAULT: see-through, no logos - just the riders over the race. MONSTER "
-              "SX: the Monster Energy Supercross broadcast's look, with its logo - for streaming races. TOP OF "
-              "THE MOTO: black and red, the Top of the Moto Media logo over it."),
-    Toggle(kTabOther, "GAMER TAGS",     "Gamer tags",                &Config::gamerTags)
-        .Help("The other riders' names over their heads, online and off. They come from the replay the game "
-              "records while you play, so the game's own Record Demo setting has to be on. Hidden behind "
-              "hills and objects like anything else. A rider's name shows once the race has loaded everyone."),
-    Slider(kTabOther, nullptr,          "Tag distance",              &Config::gamerTagDistance, 10.0,  150.0, 5.0,    1.0,  0, " m")
-        .Help("How far away riders' names still show."),
-    Slider(kTabOther, nullptr,          "Tag size",                  &Config::gamerTagSize,     0.5,   2.0,   0.05,   100.0,  0, "%")
-        .Help("How big the names are. They get smaller with distance."),
-    Toggle(kTabOther, nullptr,          "Race position",             &Config::gamerTagPlace)
-        .Help("Each rider's place in the race in front of their name, counted from the track's timing gates "
-              "as the standings are (it shows once the track is known and the riders have crossed a gate)."),
-    Toggle(kTabOther, "WINDOW",         "Fullscreen window",         &Config::fullscreenWindow)
-        .Help("With the game in windowed mode, makes its window cover the whole screen with no border "
-              "(borderless fullscreen): Alt+Tab stays instant. Off puts the window back as it was. "
-              "Shared by all the presets."),
     Toggle(kTabOther, "THIS MENU",      "Fade while adjusting",      &Config::fadeMenu)
         .Help("While you drag a GRAPHICS slider (or step it with the arrow keys) the menu fades out, "
               "all but that slider, so you can see the whole picture change."),
@@ -1917,6 +2140,11 @@ const RowDef kRows[] = {
         .Help("How solid this menu is: all of it, the panel, its text and the help. Lower lets the game "
               "show through. Drag the corner at the menu's bottom right to make it bigger or smaller, "
               "and its top edge to move it."),
+    ColorsRow(kTabOther, nullptr,       "Menu colors",               &Config::menuColor, &Config::menuDark)
+        .Help("This menu's two colours, red and black to start with: click one to pick it (drag in the square "
+              "and along the rainbow, or type its hex code). The first is what's on or selected, the outlines "
+              "and the tabs' gradient; the second the panel (kept dark) and the gradients' far end. The logo's "
+              "flag and MXS go from one to the other. Shared by all the presets."),
     Toggle(kTabSounds, "SOUND MODS",     "125 two-stroke",            &Config::soundPack125)
         .Help("A fuller engine sound for every bike that uses the game's stock 125 two-stroke engine. "
               "The stock sounds repeat one recorded engine cycle over and over; this one plays 16 "
@@ -2083,6 +2311,18 @@ struct PanelState {
     // screen, with an OK (they can't be on together).
     bool   askReplayWarn = false;
     bool   warnModOn     = false;  // (which: the first person mod asked for, else the replay cameras)
+    // A colour being picked (a Colors row's swatch clicked): which row and which of its two, its hue,
+    // saturation and value (kept apart so the hue stays at grey), where its swatch is, what's being dragged
+    // (0 nothing, 1 the square, 2 the hue), and its hex code being typed.
+    int    pickRow      = -1;
+    int    pickWhich    = 0;
+    double pickHue = 0, pickSat = 0, pickVal = 0;
+    float  pickAnchorX = 0, pickBelow = 0, pickAbove = 0;
+    float  pickX = 0, pickY = 0, pickW = 0, pickH = 0;  // (as last drawn)
+    int    pickDrag     = 0;
+    bool   pickToggled  = false;
+    bool   hexFocus     = false;
+    std::string hexDraft;
     char   restartText[128] = "";
     // A preset being renamed (its index, -1: none): what's typed so far, and when typing started
     // (the caret blinks from then).
@@ -2473,6 +2713,8 @@ void ClosePanel()
     g_panel.askCopy = false;
     g_panel.askRestart = false;
     g_panel.askReplayWarn = false;
+    g_panel.pickRow = -1;
+    g_panel.hexFocus = false;
     g_panel.open = false;
     g_panel.dragging = -1;
     g_panel.listening = -1;
@@ -2912,7 +3154,10 @@ bool RowInactive(const RowDef& def, const Config& cfg)
     // (Controller look and its angle and speed work with the mod off too.)
     const bool lookRow = def.flag == &Config::controllerLook || def.number == &Config::lookSideDeg ||
                          def.number == &Config::lookTurnSpeed;
-    if ((def.tab == kTabFirstPerson || def.tab == kTabLook) && !cfg.enabled && def.flag != &Config::enabled && !lookRow)
+    // (The custom camera's look offsets, on the GAMEPLAY tab now, are the first person mod's too.)
+    const bool lookOffset = def.number == &Config::lookSideForward || def.number == &Config::lookSideHeight ||
+                            def.number == &Config::lookBackForward || def.number == &Config::lookBackHeight;
+    if ((def.tab == kTabFirstPerson || lookOffset) && !cfg.enabled && def.flag != &Config::enabled && !lookRow)
         return true;  // the first person mod is off
     if (def.tab == kTabReplay && (def.number || def.option)) {  // a replay camera's settings, while it's off
         const bool chase = def.number == &Config::replayDistance || def.number == &Config::replayHeight ||
@@ -2922,7 +3167,7 @@ bool RowInactive(const RowDef& def, const Config& cfg)
     if (def.number == &Config::gamerTagDistance || def.number == &Config::gamerTagSize || def.flag == &Config::gamerTagPlace)
         return !cfg.gamerTags;
     if (def.tab == kTabGraphics) {  // the shaders' rows: off with the master switch, or what they refine
-        if (def.flag == &Config::shaders)
+        if (def.flag == &Config::shaders || def.flag == &Config::fullscreenWindow)
             return false;
         if (!cfg.shaders)
             return true;
@@ -3376,7 +3621,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
     // ---- The panel: near black, a red glow rising from its bottom left, a red outline ----
     PanelFill(px, py, panelW, panelH, S(8));
     GlowRounded(px, py, panelW, panelH, S(8),
-                { px - panelW * 0.02f, py + panelH * 1.08f, panelW * 0.62f, panelH * 0.85f, 150, 10, 18, 0.30f });
+                { px - panelW * 0.02f, py + panelH * 1.08f, panelW * 0.62f, panelH * 0.85f, AccentC(150, 10, 18, 0), AccentC(150, 10, 18, 1), AccentC(150, 10, 18, 2), 0.30f });
 
     // ---- Search (top left): type to find a setting on any tab ----
     {
@@ -3393,9 +3638,9 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             else if (!hot && g_panel.searchFocus)
                 g_panel.searchFocus = false;  // a click anywhere else: done typing, the results stay
         }
-        const uint32_t fill = Rgba(30, 30, 33, 1.0f);
+        const uint32_t fill = Dark(30, 30, 33, 1.0f);
         RoundedRect(sideX - thin, sy - thin, sideW + 2 * thin, sh + 2 * thin, S(5) + thin,
-                    g_panel.searchFocus ? kAccent : (hot ? kOutline : Rgba(66, 66, 72, 1.0f)));
+                    g_panel.searchFocus ? kAccent : (hot ? kOutline : Dark(66, 66, 72, 1.0f)));
         RoundedRect(sideX, sy, sideW, sh, S(5), fill);
         // A magnifying glass.
         const float mcx = sideX + S(18), mcy = sy + std::round(sh * 0.5f) - S(1);
@@ -3448,7 +3693,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
     float logoLeft = boxR;
     if (g_logo.valid) {
         const float lx = boxR - g_logo.w, ly = topY + std::round((topH - g_logo.h) * 0.5f);
-        Quad(lx, ly, lx + g_logo.w, ly + g_logo.h, g_logo.u0, g_logo.v0, g_logo.u1, g_logo.v1, White(1.0f));
+        DrawLogo(lx, ly, 1.0f);
         LogoSweep(lx, ly, now - g_panel.openedAt);
         logoLeft = lx;
     } else {
@@ -3516,8 +3761,8 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
         const int current = ActivePreset();
         int wanted = current;
         bool renameNow = false;
-        RoundedRect(sx0 - thin, segY - thin, total + 2 * thin, segH + 2 * thin, S(5) + thin, Rgba(66, 66, 72, 1.0f));
-        RoundedRect(sx0, segY, total, segH, S(5), Rgba(24, 24, 27, 1.0f));
+        RoundedRect(sx0 - thin, segY - thin, total + 2 * thin, segH + 2 * thin, S(5) + thin, Dark(66, 66, 72, 1.0f));
+        RoundedRect(sx0, segY, total, segH, S(5), Dark(24, 24, 27, 1.0f));
         float sx = sx0;
         for (int p = 0; p < kPresetCount; ++p) {
             const bool hot = in.Inside(sx, segY, w[p], segH);
@@ -3603,7 +3848,10 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             g_panel.tab = (g_panel.tab + in.step + kTabCount) % kTabCount;
             ClearSearch();
         }
-        const float itemH = S(48), barH = S(43), top = boxY + S(4);
+        // (Ten tabs: each as tall as fits above the patch notes' button, at most as before.)
+        const float notesTop = buttonsY - S(22) - LineHeight(kFontSmall) - S(16) - 2 * LineHeight(kFontSmall) - S(4) - S(22) - S(34);
+        const float top = boxY + S(4);
+        const float itemH = std::fmin(S(48), std::floor((notesTop - S(8) - top) / kTabCount)), barH = itemH - S(5);
         {
             const double dt = g_panel.tabBarTime > 0 ? Clamp(now - g_panel.tabBarTime, 0.0, 0.1) : 0.0;
             g_panel.tabBarTime = now;
@@ -3647,8 +3895,8 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
                 g_panel.notesPage = 0;
             }
             RoundedRect(bx - thin, by - thin, bw + 2 * thin, bh + 2 * thin, S(5) + thin,
-                        g_panel.notes ? kAccent : (hot ? kOutline : Rgba(66, 66, 72, 1.0f)));
-            RoundedRect(bx, by, bw, bh, S(5), g_panel.notes ? Rgba(60, 10, 14, 1.0f) : Rgba(30, 30, 33, 1.0f));
+                        g_panel.notes ? kAccent : (hot ? kOutline : Dark(66, 66, 72, 1.0f)));
+            RoundedRect(bx, by, bw, bh, S(5), g_panel.notes ? Accent(60, 10, 14, 1.0f) : Dark(30, 30, 33, 1.0f));
             const float tw = TextWidth(kFontSmall, label, S(2));
             Text(kFontSmall, bx + std::round((bw - tw) * 0.5f), by + std::round((bh - lh) * 0.5f), label,
                  g_panel.notes || hot ? White(1.0f) : kLabel, S(2));
@@ -3726,7 +3974,13 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
     if (g_panel.dropRow >= 0 && (g_panel.dropRow >= kRowCount || !RowShown(g_panel.dropRow)))
         g_panel.dropRow = -1;
     const int dropBefore = g_panel.dropRow;
-    const bool overDrop = dropBefore >= 0 && in.Inside(g_panel.dropX, g_panel.dropY, g_panel.dropW, g_panel.dropItemH * g_panel.dropCount);
+    // (The same under an open colour picker, where it was last drawn.)
+    if (g_panel.pickRow >= 0 && (g_panel.pickRow >= kRowCount || !RowShown(g_panel.pickRow)))
+        g_panel.pickRow = -1;
+    const bool overPick = g_panel.pickRow >= 0 && in.Inside(g_panel.pickX, g_panel.pickY, g_panel.pickW, g_panel.pickH);
+    g_panel.pickToggled = false;
+    const bool overDrop = (dropBefore >= 0 && in.Inside(g_panel.dropX, g_panel.dropY, g_panel.dropW, g_panel.dropItemH * g_panel.dropCount)) ||
+                          overPick;
     bool dropToggled = false;
     float y = boxY + topPad - g_panel.scroll;
     int item = kFirstRowItem, lastTab = -1;
@@ -3773,7 +4027,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
         const bool kept = i == g_panel.adjustRow && g_panel.opacity < 0.999f;
         const size_t keptBegin = g_batch.size();
         if (kept)
-            RoundedRect(hx, y - S(2), hw, rowH + S(4), S(6), Rgba(8, 8, 10, 0.92f * (1.0f - g_panel.opacity)));
+            RoundedRect(hx, y - S(2), hw, rowH + S(4), S(6), Dark(8, 8, 10, 0.92f * (1.0f - g_panel.opacity)));
         if (hot || active)
             Rect(hx, y, hw, rowH, White(0.04f));
         if (focused)
@@ -3834,7 +4088,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             RoundedRect(tagX, tagY, tagW, tagH, S(4), kAccent);
             RoundedRect(tagX + 1, tagY + 1, tagW - 2, tagH - 2, std::fmax(0.0f, S(4) - 1), kBoxSolid);
             Text(kFontSmall, tagX + S(8), tagY + std::round((tagH - LineHeight(kFontSmall)) * 0.5f), def.badge,
-                 Rgba(236, 38, 44, 1.0f), S(2));
+                 Accent(236, 38, 44, 1.0f), S(2));
         }
 
         if (def.kind == RowKind::Slider) {
@@ -3872,8 +4126,64 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             if (fillW >= 1.0f)
                 RoundedRect(fillX, midY - std::round(barH * 0.5f), fillW, barH, barH * 0.5f, inactive ? kDim : White(0.96f));
             if (active || trackHot)
-                Disc(knobX, midY, S(11), Rgba(206, 18, 26, 0.4f));
+                Disc(knobX, midY, S(11), Accent(206, 18, 26, 0.4f));
             Disc(knobX, midY, active ? S(7) : (trackHot ? S(6) : S(5)), inactive ? kDim : White(1.0f));
+        } else if (def.kind == RowKind::Colors) {
+            // A bar of the gradient between the two colours, a swatch at each end; a click on one opens its picker.
+            const int colors[2] = { cfg.*def.color, cfg.*def.color2 };
+            const uint32_t c0 = RgbaOfHex(colors[0]), c1 = RgbaOfHex(colors[1]);
+            const float bw = S(210), bh = S(36), bx = right - bw, by = std::round(midY - bh * 0.5f), r = S(9);
+            RoundedRect(bx, by, r * 2 + S(2), bh, r, c0);
+            RoundedRect(bx + bw - r * 2 - S(2), by, r * 2 + S(2), bh, r, c1);
+            GradientH(bx + r, by, bw - 2 * r, bh, c0, c1);
+            // (On whole pixels, the ring too: at small menu sizes a ring on fractions of a pixel came apart.)
+            const float sw = std::round(bh - S(10)), ring = std::fmax(1.0f, std::round(S(2)));
+            const float swR = std::round(std::fmax(S(6), 3.0f));
+            for (int k = 0; k < 2; ++k) {
+                const float sx = std::round(k == 0 ? bx + S(5) : bx + bw - S(5) - sw), sy = std::round(midY - sw * 0.5f);
+                const bool swHot = hot && !inactive && in.Inside(sx - S(4), sy - S(4), sw + S(8), sw + S(8));
+                const bool open = g_panel.pickRow == i && g_panel.pickWhich == k;
+                RoundedRect(sx, sy, sw, sw, swR, open || swHot ? White(1.0f) : White(0.85f));
+                RoundedRect(sx + ring, sy + ring, sw - 2 * ring, sw - 2 * ring, std::fmax(1.0f, swR - ring), k == 0 ? c0 : c1);
+                if (open) {
+                    g_panel.pickAnchorX = sx + sw * 0.5f;
+                    g_panel.pickBelow = by + bh + S(8);
+                    g_panel.pickAbove = by - S(8);
+                }
+                if ((swHot && in.pressed) || (focused && in.activate && k == 0 && g_panel.pickRow != i)) {
+                    g_panel.pickToggled = true;
+                    g_panel.hexFocus = false;
+                    if (open) {
+                        g_panel.pickRow = -1;
+                    } else {
+                        g_panel.pickRow = i;
+                        g_panel.pickWhich = k;
+                        HexToHsv(colors[k], g_panel.pickHue, g_panel.pickSat, g_panel.pickVal);
+                        g_panel.pickAnchorX = sx + sw * 0.5f;
+                        g_panel.pickBelow = by + bh + S(8);
+                        g_panel.pickAbove = by - S(8);
+                    }
+                }
+            }
+            // Changed from the defaults: a reset icon left of the bar (a circling arrow) puts both back.
+            static const Config kDefaults{};
+            if (colors[0] != kDefaults.*def.color || colors[1] != kDefaults.*def.color2) {
+                const float rc = S(9), rx = bx - S(24), ry = midY;
+                const bool resetHot = hot && !inactive && in.Inside(rx - rc - S(6), ry - rc - S(6), 2 * rc + S(12), 2 * rc + S(12));
+                const uint32_t ink = resetHot ? White(1.0f) : Rgba(190, 190, 196, 1.0f);
+                // The reset icon (svgrepo's "reset", flipped left to right: DrawResetIcon), from the atlas.
+                if (g_resetIcon.valid) {
+                    const float n = g_resetIcon.w, ix = std::round(rx - n * 0.5f), iy = std::round(ry - n * 0.5f);
+                    Quad(ix, iy, ix + n, iy + n, g_resetIcon.u0, g_resetIcon.v0, g_resetIcon.u1, g_resetIcon.v1, ink);
+                }
+                if (resetHot && in.pressed) {
+                    cfg.*def.color = kDefaults.*def.color;
+                    cfg.*def.color2 = kDefaults.*def.color2;
+                    g_panel.pickRow = -1;
+                    g_panel.hexFocus = false;
+                    g_panel.dirty = true;
+                }
+            }
         } else if (def.kind == RowKind::Toggle) {
             // A checkbox: red with a white tick when on.
             bool& flag = cfg.*def.flag;
@@ -3919,14 +4229,14 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
                 RoundedRect(vx, vy, vw, vh, S(3), kAccent);
             } else {
                 RoundedRect(vx, vy, vw, vh, S(3), hot ? Rgba(196, 196, 202, 1.0f) : kOutline);
-                RoundedRect(vx + thin, vy + thin, vw - 2 * thin, vh - 2 * thin, S(2), Rgba(18, 18, 20, 1.0f));
+                RoundedRect(vx + thin, vy + thin, vw - 2 * thin, vh - 2 * thin, S(2), Dark(18, 18, 20, 1.0f));
             }
             Text(kFontValue, std::round(vx + (vw - textW) * 0.5f), vy + std::round((vh - LineHeight(kFontValue)) * 0.5f), text,
                  waiting ? White(1.0f) : valueColor, 0);
         } else {
             // A choice of two to four: < VALUE > with a bar under it, a segment per option.
-            const char* options[5] = { def.offText, def.onText, def.thirdText, def.fourthText, def.fifthText };
-            const int count = def.option ? (def.fifthText ? 5 : def.fourthText ? 4 : def.thirdText ? 3 : 2) : 2;
+            const std::vector<const char*> options = OptionNames(def);
+            const int count = static_cast<int>(options.size());
             const auto Current = [&]() { return def.option ? cfg.*def.option : (cfg.*def.flag ? 1 : 0); };
             const auto Pick = [&](int o) {
                 if (def.option)
@@ -3952,7 +4262,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
                     Pick(Clamp(now0 + (in.step > 0 ? 1 : -1), 0, count - 1));
                 const bool open = g_panel.dropRow == i;
                 RoundedRect(dx, dy, dw, dh, S(3), open ? kAccent : (boxHot ? Rgba(196, 196, 202, 1.0f) : kOutline));
-                RoundedRect(dx + thin, dy + thin, dw - 2 * thin, dh - 2 * thin, std::fmax(0.0f, S(3) - thin), Rgba(14, 14, 16, 1.0f));
+                RoundedRect(dx + thin, dy + thin, dw - 2 * thin, dh - 2 * thin, std::fmax(0.0f, S(3) - thin), Dark(14, 14, 16, 1.0f));
                 const char* shownText = options[Clamp(Current(), 0, count - 1)];
                 Text(kFontValue, dx + S(14), dy + std::round((dh - LineHeight(kFontValue)) * 0.5f), shownText, valueColor, 0);
                 Chevron(dx + dw - S(18), dy + dh * 0.5f, S(5), open ? 2 : 3, stroke, open ? kAccentHot : White(0.9f));
@@ -3987,14 +4297,14 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             if (focused && in.activate)
                 Pick((current + 1) % count);
             current = Current();
-            const uint32_t arrowOn = inactive ? kDim : White(0.95f), arrowOff = Rgba(70, 70, 76, 1.0f);
+            const uint32_t arrowOn = inactive ? kDim : White(0.95f), arrowOff = Dark(70, 70, 76, 1.0f);
             const float ak = S(7);
             Chevron(vx - arrowW * 0.5f, vy + vh * 0.5f, ak, 0, stroke,
                     current > 0 ? (leftHot ? kAccentHot : arrowOn) : arrowOff);
             Chevron(vx + vw + arrowW * 0.5f, vy + vh * 0.5f, ak, 1, stroke,
                     current < count - 1 ? (rightHot ? kAccentHot : arrowOn) : arrowOff);
             RoundedRect(vx, vy, vw, vh, S(2), valueHot ? Rgba(214, 214, 220, 1.0f) : Rgba(150, 150, 156, 1.0f));
-            RoundedRect(vx + thin, vy + thin, vw - 2 * thin, vh - 2 * thin, S(2), Rgba(10, 10, 12, 1.0f));
+            RoundedRect(vx + thin, vy + thin, vw - 2 * thin, vh - 2 * thin, S(2), Dark(10, 10, 12, 1.0f));
             const char* shown = options[Clamp(current, 0, count - 1)];
             Text(kFontValue, std::round(vx + (vw - TextWidth(kFontValue, shown, 0)) * 0.5f),
                  vy + std::round((vh - LineHeight(kFontValue)) * 0.5f), shown, valueColor, 0);
@@ -4002,7 +4312,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             const float segW = (vw - (count - 1) * gap) / count;
             for (int o = 0; o < count; ++o)
                 Rect(vx + o * (segW + gap), barY, segW, barH,
-                     o == current ? (inactive ? kDim : White(0.95f)) : Rgba(64, 64, 70, 1.0f));
+                     o == current ? (inactive ? kDim : White(0.95f)) : Dark(64, 64, 70, 1.0f));
         }
         if (kept)
             g_keepRanges.push_back({ keptBegin, g_batch.size() });
@@ -4011,15 +4321,15 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
     // The open dropdown's list, over the rows: a click on an item picks it; anywhere else closes it.
     if (g_panel.dropRow >= 0) {
         const RowDef& d = kRows[g_panel.dropRow];
-        const char* options[5] = { d.offText, d.onText, d.thirdText, d.fourthText, d.fifthText };
-        const int count = std::min(g_panel.dropCount, 5);
+        const std::vector<const char*> options = OptionNames(d);
+        const int count = std::min(g_panel.dropCount, static_cast<int>(options.size()));
         const int current = d.option ? cfg.*d.option : 0;
         const float lx = g_panel.dropX, ly = g_panel.dropY, lw = g_panel.dropW, ih = g_panel.dropItemH;
         RoundedRect(lx - thin, ly - thin, lw + 2 * thin, ih * count + 2 * thin, S(3), kOutline);
         for (int o = 0; o < count; ++o) {
             const float iy = ly + ih * o;
             const bool itemHot = in.Inside(lx, iy, lw, ih);
-            Rect(lx, iy, lw, ih, o == current ? kAccent : (itemHot ? Rgba(46, 46, 52, 1.0f) : Rgba(16, 16, 18, 1.0f)));
+            Rect(lx, iy, lw, ih, o == current ? kAccent : (itemHot ? Dark(46, 46, 52, 1.0f) : Dark(16, 16, 18, 1.0f)));
             Text(kFontValue, lx + S(14), iy + std::round((ih - LineHeight(kFontValue)) * 0.5f), options[o] ? options[o] : "", White(0.95f), 0);
             if (itemHot && in.pressed && d.option && dropBefore >= 0) {
                 SetOption(cfg.*d.option, o);
@@ -4029,11 +4339,95 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
     }
     if (in.pressed && dropBefore >= 0 && !dropToggled && !overDrop)
         g_panel.dropRow = -1;
+    // The colour picker: a square of the hue's colours (white to it across, black down), the hues along a
+    // bar under it, and the colour's hex code to type. Over the rows; a click anywhere else closes it.
+    if (g_panel.pickRow >= 0) {
+        const RowDef& d = kRows[g_panel.pickRow];
+        int& target = g_panel.pickWhich == 0 ? cfg.*d.color : cfg.*d.color2;
+        const float cardPad = S(14), cardW = S(252), svW = cardW - 2 * cardPad, svH = S(150), hueH = S(14), hexH = S(38);
+        const float cardH = cardPad + svH + S(18) + hueH + S(18) + hexH + cardPad;
+        const float cardX = std::round(Clamp(g_panel.pickAnchorX - cardW * 0.5f, boxX + S(4), boxX + boxW - cardW - S(4)));
+        const float cardY = std::round(g_panel.pickBelow + cardH <= boxB ? g_panel.pickBelow : g_panel.pickAbove - cardH);
+        g_panel.pickX = cardX;
+        g_panel.pickY = cardY;
+        g_panel.pickW = cardW;
+        g_panel.pickH = cardH;
+        const float svX = cardX + cardPad, svY = cardY + cardPad, hueY = svY + svH + S(18), hexY = hueY + hueH + S(18);
+        // The mouse: dragging in the square or along the hues; a click in the hex box types in it.
+        if (in.pressed && !g_panel.pickToggled) {
+            if (in.Inside(svX - S(6), svY - S(6), svW + S(12), svH + S(12)))
+                g_panel.pickDrag = 1;
+            else if (in.Inside(svX - S(8), hueY - S(8), svW + S(16), hueH + S(16)))
+                g_panel.pickDrag = 2;
+            else if (in.Inside(svX, hexY, svW, hexH)) {
+                g_panel.hexFocus = true;
+                char hex[8];
+                snprintf(hex, sizeof hex, "%06x", target & 0xFFFFFF);
+                g_panel.hexDraft = hex;
+            } else if (!in.Inside(cardX, cardY, cardW, cardH)) {
+                g_panel.pickRow = -1;
+                g_panel.hexFocus = false;
+            }
+        }
+        if (!in.down)
+            g_panel.pickDrag = 0;
+        if (g_panel.pickRow >= 0 && g_panel.pickDrag) {
+            if (g_panel.pickDrag == 1) {
+                g_panel.pickSat = Clamp((in.mx - svX) / svW, 0.0f, 1.0f);
+                g_panel.pickVal = 1.0 - Clamp((in.my - svY) / svH, 0.0f, 1.0f);
+            } else {
+                g_panel.pickHue = Clamp((in.mx - svX) / svW, 0.0f, 0.9999f);
+            }
+            const int picked = HsvToHex(g_panel.pickHue, g_panel.pickSat, g_panel.pickVal);
+            if (picked != target) {
+                target = picked;
+                g_panel.dirty = true;
+            }
+            g_panel.hexFocus = false;
+        }
+        if (g_panel.pickRow >= 0) {
+            // The card.
+            RoundedRect(cardX - S(1), cardY - S(1), cardW + S(2), cardH + S(2), S(10), Rgba(70, 70, 78, 1.0f));
+            RoundedRect(cardX, cardY, cardW, cardH, S(10), Rgba(28, 24, 26, 1.0f));
+            // The square: white to the hue across, then black over it downward.
+            const uint32_t hueColor = RgbaOfHex(HsvToHex(g_panel.pickHue, 1.0, 1.0));
+            GradientH(svX, svY, svW, svH, White(1.0f), hueColor);
+            GradientV(svX, svY, svW, svH, Rgba(0, 0, 0, 0.0f), Rgba(0, 0, 0, 1.0f));
+            const float kx = svX + static_cast<float>(g_panel.pickSat) * svW, ky = svY + static_cast<float>(1.0 - g_panel.pickVal) * svH;
+            Disc(kx, ky, S(6), White(1.0f));
+            Disc(kx, ky, S(4), RgbaOfHex(target));
+            // The hues: red, yellow, green, cyan, blue, magenta and red again.
+            static const int kHues[7] = { 0xFF0000, 0xFFFF00, 0x00FF00, 0x00FFFF, 0x0000FF, 0xFF00FF, 0xFF0000 };
+            RoundedRect(svX, hueY, S(8), hueH, S(4), RgbaOfHex(kHues[0]));
+            RoundedRect(svX + svW - S(8), hueY, S(8), hueH, S(4), RgbaOfHex(kHues[6]));
+            for (int k = 0; k < 6; ++k) {
+                const float x0 = svX + S(4) + (svW - S(8)) * k / 6.0f, x1 = svX + S(4) + (svW - S(8)) * (k + 1) / 6.0f;
+                GradientH(x0, hueY, x1 - x0 + 0.5f, hueH, RgbaOfHex(kHues[k]), RgbaOfHex(kHues[k + 1]));
+            }
+            const float hx = svX + static_cast<float>(g_panel.pickHue) * svW;
+            RoundedRect(std::round(hx - S(6)), hueY - S(5), S(12), hueH + S(10), S(4), White(1.0f));
+            // The hex code (typed: as typed, a caret blinking).
+            const bool typing = g_panel.hexFocus;
+            RoundedRect(svX, hexY, svW, hexH, S(8), typing ? Rgba(110, 110, 230, 1.0f) : Rgba(90, 90, 98, 1.0f));
+            RoundedRect(svX + thin * 2, hexY + thin * 2, svW - thin * 4, hexH - thin * 4, std::fmax(0.0f, S(8) - thin * 2), Rgba(20, 18, 20, 1.0f));
+            char shown[16];
+            if (typing)
+                snprintf(shown, sizeof shown, "%s", g_panel.hexDraft.c_str());
+            else
+                snprintf(shown, sizeof shown, "%06x", target & 0xFFFFFF);
+            const float ty = hexY + std::round((hexH - LineHeight(kFontValue)) * 0.5f);
+            Text(kFontValue, svX + S(12), ty, "#", kDim, 0);
+            const float tx = svX + S(12) + TextWidth(kFontValue, "# ", 0);
+            Text(kFontValue, tx, ty, shown, White(1.0f), 0);
+            if (typing && std::fmod(now, 1.0) < 0.55)
+                Rect(tx + TextWidth(kFontValue, shown, 0) + S(1), ty + S(2), std::fmax(1.0f, S(2)), LineHeight(kFontValue) - S(4), White(1.0f));
+        }
+    }
     if (g_panel.notes) {
         LayoutNotes(g_panel.notesPage, cx, boxY + notesBarH + S(14) - g_panel.scroll, cw, true, s, boxY + notesBarH - S(60),
                     boxB + S(10));
         // The versions, one button each (the chosen one red), over a solid strip the notes scroll under.
-        Rect(boxX, boxY, boxW, notesBarH, Rgba(8, 8, 10, 1.0f));
+        Rect(boxX, boxY, boxW, notesBarH, Dark(8, 8, 10, 1.0f));
         Rect(cx, boxY + notesBarH - S(1), cw, std::fmax(1.0f, S(1)), kLine);
         const float bh = S(34), by = boxY + std::round((notesBarH - bh) * 0.5f), gapX = S(8);
         float bx = cx;
@@ -4047,7 +4441,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             if (hot && in.pressed)
                 g_panel.notesPage = static_cast<int>(v);
             RoundedRect(bx, by, bw, bh, S(5),
-                        chosen ? kAccent : (hot ? Rgba(54, 54, 60, 1.0f) : Rgba(30, 30, 33, 1.0f)));
+                        chosen ? kAccent : (hot ? Dark(54, 54, 60, 1.0f) : Dark(30, 30, 33, 1.0f)));
             Text(kFontLabel, bx + std::round((bw - TextWidth(kFontLabel, name, 0)) * 0.5f),
                  by + std::round((bh - LineHeight(kFontLabel)) * 0.5f), name, chosen || hot ? White(1.0f) : kLabel, 0);
             bx += bw + gapX;
@@ -4059,7 +4453,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
         const auto Button = [&](float bx, float by, float bw, float bh, const char* label, bool primary, bool enabled) {
             const bool hot = enabled && in.Inside(bx, by, bw, bh) && in.Inside(boxX, boxY + notesBarH, boxW, boxH - notesBarH);
             RoundedRect(bx, by, bw, bh, S(5),
-                        !enabled ? Rgba(26, 26, 29, 1.0f) : primary ? (hot ? kAccentHot : kAccent) : (hot ? Rgba(58, 58, 64, 1.0f) : Rgba(34, 34, 38, 1.0f)));
+                        !enabled ? Dark(26, 26, 29, 1.0f) : primary ? (hot ? kAccentHot : kAccent) : (hot ? Dark(58, 58, 64, 1.0f) : Dark(34, 34, 38, 1.0f)));
             const float tw = TextWidth(kFontSmall, label, S(2));
             Text(kFontSmall, bx + std::round((bw - tw) * 0.5f), by + std::round((bh - LineHeight(kFontSmall)) * 0.5f), label,
                  !enabled ? kDim : White(1.0f), S(2));
@@ -4069,7 +4463,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             if (ly + rowH >= boxY + notesBarH && ly <= boxB) {
                 const bool current = setup.name == setups::Current();
                 if (current)
-                    GradientH(boxX, ly, std::round(boxW * 0.6f), rowH, Rgba(206, 18, 26, 0.22f), Rgba(206, 18, 26, 0.0f));
+                    GradientH(boxX, ly, std::round(boxW * 0.6f), rowH, Accent(206, 18, 26, 0.22f), Accent(206, 18, 26, 0.0f));
                 const float ty = ly + std::round((rowH - LineHeight(kFontLabel)) * 0.5f);
                 // (Five buttons from the right: SAVE, LOAD, COPY, RENAME, DELETE.)
                 const float bh = S(32), by = ly + std::round((rowH - bh) * 0.5f), bw = S(86), bgap = S(8);
@@ -4079,7 +4473,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
                     // Its new name, typed in a box where the name was (Enter or OK keeps it, Esc or CANCEL doesn't).
                     const float fx = cx - S(8), fw = BX(4) - S(12) - fx, fh = S(34), fy = ly + std::round((rowH - fh) * 0.5f);
                     RoundedRect(fx - thin, fy - thin, fw + 2 * thin, fh + 2 * thin, S(5) + thin, kAccent);
-                    RoundedRect(fx, fy, fw, fh, S(5), Rgba(30, 30, 33, 1.0f));
+                    RoundedRect(fx, fy, fw, fh, S(5), Dark(30, 30, 33, 1.0f));
                     const float tx = fx + S(8), tty = fy + std::round((fh - LineHeight(kFontLabel)) * 0.5f);
                     Text(kFontLabel, tx, tty, g_panel.setupRenameDraft.c_str(), White(1.0f), 0);
                     if (std::fmod(now, 1.0) < 0.6)
@@ -4163,7 +4557,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             Text(kFontLabel, cx, ly + std::round((rowH - LineHeight(kFontLabel)) * 0.5f),
                  "No setups yet: type a name above and SAVE AS NEW to keep the one you're riding with.", kDim, 0);
         // The strip along the top (the list scrolls under it): the new setup's name, and SAVE AS NEW.
-        Rect(boxX, boxY, boxW, notesBarH, Rgba(8, 8, 10, 1.0f));
+        Rect(boxX, boxY, boxW, notesBarH, Dark(8, 8, 10, 1.0f));
         Rect(cx, boxY + notesBarH - S(1), cw, std::fmax(1.0f, S(1)), kLine);
         const float fh = S(36), fy = boxY + std::round((notesBarH - fh) * 0.5f);
         const char* label = "NEW SETUP";
@@ -4184,8 +4578,8 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
         }
         const bool valid = setups::ValidName(g_panel.setupName);
         RoundedRect(fx - thin, fy - thin, fw + 2 * thin, fh + 2 * thin, S(5) + thin,
-                    g_panel.setupNameFocus ? kAccent : (fieldHot ? kOutline : Rgba(66, 66, 72, 1.0f)));
-        RoundedRect(fx, fy, fw, fh, S(5), Rgba(30, 30, 33, 1.0f));
+                    g_panel.setupNameFocus ? kAccent : (fieldHot ? kOutline : Dark(66, 66, 72, 1.0f)));
+        RoundedRect(fx, fy, fw, fh, S(5), Dark(30, 30, 33, 1.0f));
         const float tx = fx + S(12), tty = fy + std::round((fh - LineHeight(kFontValue)) * 0.5f);
         if (g_panel.setupName.empty() && !g_panel.setupNameFocus)
             Text(kFontValue, tx, tty, "Name it (letters, numbers, - _)", Rgba(120, 120, 126, 1.0f), 0);
@@ -4199,7 +4593,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             exists = exists || setup.name == g_panel.setupName;
         const float sx = right - saveW;
         const bool saveHot = valid && !busy && in.Inside(sx, fy, saveW, fh);
-        RoundedRect(sx, fy, saveW, fh, S(5), !valid || busy ? Rgba(26, 26, 29, 1.0f) : saveHot ? kAccentHot : kAccent);
+        RoundedRect(sx, fy, saveW, fh, S(5), !valid || busy ? Dark(26, 26, 29, 1.0f) : saveHot ? kAccentHot : kAccent);
         const char* saveLabel = exists ? "SAVE OVER IT" : "SAVE AS NEW";
         Text(kFontSmall, sx + std::round((saveW - TextWidth(kFontSmall, saveLabel, S(2))) * 0.5f),
              fy + std::round((fh - LineHeight(kFontSmall)) * 0.5f), saveLabel, !valid || busy ? kDim : White(1.0f), S(2));
@@ -4217,7 +4611,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             // writes them out - so the paste can't change them.)
             const float px2 = sx - S(12) - pasteW;
             const bool pasteHot = !busy && in.Inside(px2, fy, pasteW, fh);
-            RoundedRect(px2, fy, pasteW, fh, S(5), busy ? Rgba(26, 26, 29, 1.0f) : pasteHot ? Rgba(58, 58, 64, 1.0f) : Rgba(34, 34, 38, 1.0f));
+            RoundedRect(px2, fy, pasteW, fh, S(5), busy ? Dark(26, 26, 29, 1.0f) : pasteHot ? Dark(58, 58, 64, 1.0f) : Dark(34, 34, 38, 1.0f));
             const char* pasteLabel = "PASTE SETUP";
             Text(kFontSmall, px2 + std::round((pasteW - TextWidth(kFontSmall, pasteLabel, S(2))) * 0.5f),
                  fy + std::round((fh - LineHeight(kFontSmall)) * 0.5f), pasteLabel, busy ? kDim : White(1.0f), S(2));
@@ -4276,10 +4670,10 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
         const bool scrollable = maxScroll > 0.5f;
         const bool upHot = scrollable && in.Inside(sbX - S(12), boxY - S(6), sbW + S(24), S(28));
         const bool downHot = scrollable && in.Inside(sbX - S(12), boxB - S(22), sbW + S(24), S(28));
-        const uint32_t idle = Rgba(170, 170, 176, 1.0f), off = Rgba(70, 70, 76, 1.0f);
+        const uint32_t idle = Rgba(170, 170, 176, 1.0f), off = Dark(70, 70, 76, 1.0f);
         Chevron(mid, boxY + S(8), S(7), 2, stroke, scrollable ? (upHot ? White(1.0f) : idle) : off);
         Chevron(mid, boxB - S(8), S(7), 3, stroke, scrollable ? (downHot ? White(1.0f) : idle) : off);
-        RoundedRect(sbX, trackTop, sbW, trackLen, sbW * 0.5f, Rgba(36, 36, 40, 1.0f));
+        RoundedRect(sbX, trackTop, sbW, trackLen, sbW * 0.5f, Dark(36, 36, 40, 1.0f));
         const float thumbLen = scrollable ? std::fmax(S(36), trackLen * boxH / listH) : trackLen;
         const float thumbY = trackTop + (scrollable ? (trackLen - thumbLen) * (g_panel.scroll / maxScroll) : 0.0f);
         const bool thumbHot = scrollable && in.Inside(sbX - S(8), thumbY, sbW + S(16), thumbLen);
@@ -4304,7 +4698,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             }
         }
         RoundedRect(sbX, thumbY, sbW, thumbLen, sbW * 0.5f,
-                    !scrollable ? Rgba(60, 60, 66, 1.0f) : (thumbHot || g_panel.scrollDrag ? Rgba(214, 214, 220, 1.0f) : Rgba(150, 150, 156, 1.0f)));
+                    !scrollable ? Dark(60, 60, 66, 1.0f) : (thumbHot || g_panel.scrollDrag ? Rgba(214, 214, 220, 1.0f) : Rgba(150, 150, 156, 1.0f)));
         g_panel.scrollTarget = Clamp(g_panel.scrollTarget, 0.0f, maxScroll);
     }
 
@@ -4345,15 +4739,16 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
             else
                 snprintf(readout, sizeof readout, "SNOW ON   \xB7   SNOWFALL %.0f%%   \xB7   WIND %.0f%%", cfg.snowfall * 100.0,
                          cfg.snowWind * 100.0);
-        } else if (g_panel.tab == kTabLook) {
-            snprintf(readout, sizeof readout, "%s   \xB7   THE LOOK BUTTONS ARE ON THE KEYBINDS TAB",
-                     cfg.controllerLook ? gamepad::StatusText() : "CONTROLLER LOOK OFF");
         } else if (g_panel.tab == kTabSounds) {
             snprintf(readout, sizeof readout, "ENGINE SOUNDS ARE HEARD FROM THE NEXT TIME THE GAME STARTS   \xB7   "
                      "THE BRAKE SOUNDS RIGHT AWAY");
         } else if (g_panel.tab == kTabOther) {
+            snprintf(readout, sizeof readout, "DRAG THE MENU'S TOP EDGE TO MOVE IT, ITS BOTTOM RIGHT CORNER TO RESIZE IT");
+        } else if (g_panel.tab == kTabGameplay) {
+            // (The HUD's state, and the controller's for looking around.)
             const char* status = GameOverlayStatusText();
-            snprintf(readout, sizeof readout, "%s", status[0] ? status : "THE GAME'S MENU (ESC) SHOWS A HIDDEN HUD, THE MOUSE A HIDDEN CURSOR");
+            snprintf(readout, sizeof readout, "%s   \xB7   %s", status[0] ? status : "ESC SHOWS A HIDDEN HUD, THE MOUSE A HIDDEN CURSOR",
+                     cfg.controllerLook ? gamepad::StatusText() : "CONTROLLER LOOK OFF");
         } else if (g_panel.tab == kTabReplay) {
             // (Replays are looked for only while something would change them.)
             snprintf(readout, sizeof readout, "%s", cfg.replayCameras || cfg.replayThirdLock || cfg.enabled
@@ -4408,15 +4803,15 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
         // curve - every button's corners looked cut off.)
         const float r = std::floor(std::fmax(S(4), 2.0f)), b = std::fmax(1.0f, S(2)), ri = std::fmax(r - b, 1.0f);
         if (primary) {
-            RoundedRect(bx, by, bw, buttonH, r, focused ? Rgba(255, 96, 100, 1.0f) : Rgba(232, 52, 58, 1.0f));
+            RoundedRect(bx, by, bw, buttonH, r, focused ? Accent(255, 96, 100, 1.0f) : Accent(232, 52, 58, 1.0f));
             GradientRounded(bx + b, by + b, bw - 2 * b, buttonH - 2 * b, ri,
-                            held ? kAccent : (focused ? Rgba(236, 38, 44, 1.0f) : Rgba(214, 22, 30, 1.0f)),
-                            held ? kAccentDeep : Rgba(140, 8, 14, 1.0f));
+                            held ? kAccent : (focused ? Accent(236, 38, 44, 1.0f) : Accent(214, 22, 30, 1.0f)),
+                            held ? kAccentDeep : Accent(140, 8, 14, 1.0f));
         } else {
             RoundedRect(bx, by, bw, buttonH, r, focused ? Rgba(176, 176, 182, 1.0f) : Rgba(88, 88, 94, 1.0f));
             GradientRounded(bx + b, by + b, bw - 2 * b, buttonH - 2 * b, ri,
-                            held ? Rgba(30, 30, 33, 1.0f) : (focused ? Rgba(54, 54, 58, 1.0f) : Rgba(42, 42, 46, 1.0f)),
-                            Rgba(18, 18, 20, 1.0f));
+                            held ? Dark(30, 30, 33, 1.0f) : (focused ? Dark(54, 54, 58, 1.0f) : Dark(42, 42, 46, 1.0f)),
+                            Dark(18, 18, 20, 1.0f));
         }
         const float labelW = TextWidth(kFontButton, label, 0);
         Text(kFontButton, std::round(bx + (bw - labelW) * 0.5f), by + std::round((buttonH - LineHeight(kFontButton)) * 0.5f), label,
@@ -4549,7 +4944,7 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
     if (in.inside) {
         const size_t cursorBegin = g_batch.size();
         g_menuCursor = cursorBegin;
-        Disc(in.mx, in.my, S(6) + 1.5f, Rgba(0, 0, 0, 0.55f));
+        Disc(in.mx, in.my, S(6) + 1.5f, Dark(0, 0, 0, 0.55f));
         Disc(in.mx, in.my, S(5), White(1.0f));
         g_keepRanges.push_back({ cursorBegin, g_batch.size() });
     }
@@ -4743,7 +5138,7 @@ void HintVignette(int width, int height, double now)
     constexpr int kAround = 96, kOut = 24;
     const auto Dark = [&](int k) {
         float v = smoothstep01((static_cast<float>(k) / kOut - 0.3f) / 0.75f);
-        return Rgba(0, 0, 0, v * v * 0.78f * in * out);
+        return Rgba(0, 0, 0, v * v * 0.78f * in * out);  // (the screen around the card: always black)
     };
     const auto At = [&](int i, int k, float& x, float& y) {
         const float a = 6.2831853f * static_cast<float>(i) / kAround, r = reach * static_cast<float>(k) / kOut;
@@ -4819,19 +5214,19 @@ void BuildStartupHint(int width, int height, double now)
     // Its shadow: soft, a little below it.
     for (int i = 5; i >= 1; --i) {
         const float e = S(3.0f * i);
-        RoundedRect(x - e, y - e + S(8), w + 2 * e, h + 2 * e, r + e, Rgba(0, 0, 0, 0.09f * a));
+        RoundedRect(x - e, y - e + S(8), w + 2 * e, h + 2 * e, r + e, Dark(0, 0, 0, 0.09f * a));
     }
     // The card: its outline, its body, darker toward the bottom with a faint red glow rising there, and a
     // thin light along its top edge.
-    RoundedRect(x - 1, y - 1, w + 2, h + 2, r + 1, Faded(Rgba(210, 24, 32, 0.9f), a));
-    RoundedRect(x, y, w, h, r, Faded(Rgba(26, 26, 30, 0.98f), a));
+    RoundedRect(x - 1, y - 1, w + 2, h + 2, r + 1, Faded(Accent(210, 24, 32, 0.9f), a));
+    RoundedRect(x, y, w, h, r, Faded(Dark(26, 26, 30, 0.98f), a));
     GlowRounded(x, y, w, h, r, GlowSpec{ x + w * 0.5f, y + h * 1.25f, w * 0.95f, h * 1.15f, 0, 0, 0, 0.55f * a });
-    GlowRounded(x, y, w, h, r, GlowSpec{ x + w * 0.5f, y + h + S(6), w * 0.5f, h * 0.75f, 200, 16, 24, 0.24f * a });
+    GlowRounded(x, y, w, h, r, GlowSpec{ x + w * 0.5f, y + h + S(6), w * 0.5f, h * 0.75f, AccentC(200, 16, 24, 0), AccentC(200, 16, 24, 1), AccentC(200, 16, 24, 2), 0.24f * a });
     Rect(x + r, y + 1, w - 2 * r, 1, White(0.08f * a));
     // The logo.
     const float lx = std::round(x + (w - logoW) * 0.5f), ly = y + padTop;
     if (g_logo.valid) {
-        Quad(lx, ly, lx + g_logo.w, ly + g_logo.h, g_logo.u0, g_logo.v0, g_logo.u1, g_logo.v1, White(a));
+        DrawLogo(lx, ly, a);
         if (a > 0.99f)
             LogoSweep(lx, ly, t < 3.0 ? t : t - 2.5);  // (the menu's own sweep, twice while it's up: at 0.8 s and 3.3 s)
     } else {
@@ -4839,17 +5234,17 @@ void BuildStartupHint(int width, int height, double now)
     }
     // The red line under it, fading out to both sides.
     const float dy = ly + logoH + divGap, dx = x + padX, dw = w - 2 * padX;
-    GradientH(dx, dy, std::round(dw * 0.5f), 1, Rgba(210, 24, 32, 0.0f), Rgba(230, 40, 48, 0.85f * a));
-    GradientH(dx + std::round(dw * 0.5f), dy, dw - std::round(dw * 0.5f), 1, Rgba(230, 40, 48, 0.85f * a), Rgba(210, 24, 32, 0.0f));
+    GradientH(dx, dy, std::round(dw * 0.5f), 1, Accent(210, 24, 32, 0.0f), Accent(230, 40, 48, 0.85f * a));
+    GradientH(dx + std::round(dw * 0.5f), dy, dw - std::round(dw * 0.5f), 1, Accent(230, 40, 48, 0.85f * a), Accent(210, 24, 32, 0.0f));
     // "Press [key] to open the menu", the key a key cap.
     const float rowY = dy + 1 + divGap;
     float px = std::round(x + (w - lineW) * 0.5f);
     const float ty = rowY + std::round((keyH - textH) * 0.5f);
     Text(kFontLabel, px, ty, before, Faded(kLabel, a), 0);
     px += beforeW + gap;
-    RoundedRect(px, rowY + S(3), keyW, keyH, S(7), Rgba(0, 0, 0, 0.55f * a));  // (its depth: the side below it)
+    RoundedRect(px, rowY + S(3), keyW, keyH, S(7), Dark(0, 0, 0, 0.55f * a));  // (its depth: the side below it)
     RoundedRect(px, rowY, keyW, keyH, S(7), Faded(Rgba(150, 150, 158, 0.9f), a));
-    RoundedRect(px + 1, rowY + 1, keyW - 2, keyH - 2, S(7) - 1, Faded(Rgba(44, 44, 50, 1.0f), a));
+    RoundedRect(px + 1, rowY + 1, keyW - 2, keyH - 2, S(7) - 1, Faded(Dark(44, 44, 50, 1.0f), a));
     GradientV(px + S(4), rowY + 1, keyW - S(8), std::round(keyH * 0.45f), White(0.07f * a), White(0.0f));
     Text(kFontValue, px + std::round((keyW - TextWidth(kFontValue, key, S(1))) * 0.5f),
          rowY + std::round((keyH - keyTextH) * 0.5f), key, White(a), S(1));
@@ -4859,7 +5254,7 @@ void BuildStartupHint(int width, int height, double now)
     g_hintLink.w = 0;
     if (link[0]) {
         const float lx2 = std::round(x + (w - linkW) * 0.5f), ly2 = rowY + keyH + linkGap;
-        const uint32_t colour = g_hintLink.hot ? Rgba(255, 90, 96, 1.0f) : kAccentHot;
+        const uint32_t colour = g_hintLink.hot ? Accent(255, 90, 96, 1.0f) : kAccentHot;
         Text(kFontLabel, lx2, ly2, link, Faded(colour, a), 0);
         if (g_hintLink.hot)
             Rect(lx2, ly2 + linkH + S(1), linkW, std::fmax(1.0f, S(1)), Faded(colour, a));
@@ -4940,7 +5335,7 @@ int BuildQuestion(int screenWidth, int screenHeight, const Input& in, const char
 {
     const float s = g_atlasScale;
     const auto S = [s](float v) { return std::round(v * s); };
-    Rect(0, 0, static_cast<float>(screenWidth), static_cast<float>(screenHeight), Rgba(0, 0, 0, 0.55f));
+    Rect(0, 0, static_cast<float>(screenWidth), static_cast<float>(screenHeight), Dark(0, 0, 0, 0.55f));
     const PanelPlace panel = PanelOnScreen(screenHeight);
     const float boxW = S(640), boxH = S(260);
     const float bx = std::round(panel.x + (panel.w - boxW) * 0.5f), by = std::round(panel.y + (panel.h - boxH) * 0.5f);
@@ -4985,7 +5380,7 @@ int BuildQuestion(int screenWidth, int screenHeight, const Input& in, const char
         chosen = g_panel.askChoice;
     // The menu's own cursor, over the question (the menu behind it was drawn without the mouse).
     if (in.inside) {
-        Disc(in.mx, in.my, S(6) + 1.5f, Rgba(0, 0, 0, 0.55f));
+        Disc(in.mx, in.my, S(6) + 1.5f, Dark(0, 0, 0, 0.55f));
         Disc(in.mx, in.my, S(5), White(1.0f));
     }
     return chosen;
@@ -5114,12 +5509,12 @@ void BuildClosedWarning(int width, int height, double now)
     const float x = std::round((width - w) * 0.5f), y = std::round((height - h) * 0.5f), r = S(14);
     for (int i = 5; i >= 1; --i) {
         const float e = S(3.0f * i);
-        RoundedRect(x - e, y - e + S(8), w + 2 * e, h + 2 * e, r + e, Rgba(0, 0, 0, 0.1f * a));
+        RoundedRect(x - e, y - e + S(8), w + 2 * e, h + 2 * e, r + e, Dark(0, 0, 0, 0.1f * a));
     }
-    RoundedRect(x - S(2), y - S(2), w + S(4), h + S(4), r + S(2), Faded(Rgba(220, 26, 34, 1.0f), a));
-    RoundedRect(x, y, w, h, r, Faded(Rgba(22, 22, 26, 0.98f), a));
+    RoundedRect(x - S(2), y - S(2), w + S(4), h + S(4), r + S(2), Faded(Accent(220, 26, 34, 1.0f), a));
+    RoundedRect(x, y, w, h, r, Faded(Dark(22, 22, 26, 0.98f), a));
     float ty = y + padY;
-    Text(kFontLabel, std::round(x + (w - titleW) * 0.5f), ty, title, Faded(Rgba(255, 70, 76, 1.0f), a), S(2));
+    Text(kFontLabel, std::round(x + (w - titleW) * 0.5f), ty, title, Faded(Accent(255, 70, 76, 1.0f), a), S(2));
     ty += LineHeight(kFontLabel) + gap;
     Text(kFontSmall, std::round(x + (w - w1) * 0.5f), ty, line1, White(0.92f * a), S(1));
     ty += LineHeight(kFontSmall) + S(4);
@@ -6386,6 +6781,7 @@ void OverlayFrame(HDC dc)
 
     const double now = Seconds();
     const Config& cfg = GetConfig();
+    ApplyTheme(cfg);  // (the menu's colours: OTHER tab)
     const bool focus = GameHasFocus();
     const HWND window = WindowFromDC(dc);
     g_gameWindow = window;
@@ -6439,6 +6835,17 @@ void OverlayFrame(HDC dc)
         if (GetEnvironmentVariableA("MXCAM_TEST_MENU_ASK_COPY", nullptr, 0) > 0) {
             g_panel.askCopy = true;
             g_panel.askChoice = 1;
+        }
+        // (And a colour picker open: MXCAM_TEST_MENU_PICK = 0 the first colour, 1 the second.)
+        char pick[8] = "";
+        if (GetEnvironmentVariableA("MXCAM_TEST_MENU_PICK", pick, sizeof pick) > 0) {
+            for (int i = 0; i < kRowCount; ++i)
+                if (kRows[i].kind == RowKind::Colors) {
+                    g_panel.pickRow = i;
+                    g_panel.pickWhich = Clamp(atoi(pick), 0, 1);
+                    HexToHsv(g_panel.pickWhich ? cfg.*kRows[i].color2 : cfg.*kRows[i].color, g_panel.pickHue, g_panel.pickSat,
+                             g_panel.pickVal);
+                }
         }
         if (GetEnvironmentVariableA("MXCAM_TEST_MENU_ASK_RESTART", nullptr, 0) > 0) {
             snprintf(g_panel.restartText, sizeof g_panel.restartText, "250F SOUND ON - RESTART THE GAME TO HEAR IT");
@@ -6509,6 +6916,9 @@ void OverlayFrame(HDC dc)
         }
     } else if (g_panel.askRestart && focus && escape) {
         g_panel.askRestart = false;  // Esc on the notice: read, the menu stays open
+    } else if (g_panel.pickRow >= 0 && focus && escape) {
+        g_panel.pickRow = -1;  // Esc on the colour picker: closed, the menu stays open
+        g_panel.hexFocus = false;
     } else if (g_panel.askReplayWarn && focus && escape) {
         g_panel.askReplayWarn = false;  // (the same)
     } else if (g_panel.askDefaults && focus && escape) {
@@ -6530,7 +6940,7 @@ void OverlayFrame(HDC dc)
     } else if (g_panel.closeRequest || (focus && g_panel.listening < 0 && g_panel.renaming < 0 && !g_panel.searchFocus &&
                                         !g_panel.setupNameFocus && g_panel.setupRenaming.empty() &&
                                         !g_panel.askSticky && !g_panel.askDefaults && !g_panel.askRestart && !g_panel.askCopy &&
-                                        !g_panel.askReplayWarn && (menuKey || escape))) {
+                                        !g_panel.askReplayWarn && !g_panel.hexFocus && (menuKey || escape))) {
         g_panel.askSticky = false;
         ClosePanel();
         return;
@@ -6554,9 +6964,32 @@ void OverlayFrame(HDC dc)
         in.nav = in.step = 0;
         in.activate = false;
     }
-    if (g_panel.renaming >= 0 || g_panel.searchFocus || g_panel.setupNameFocus || !g_panel.setupRenaming.empty()) {
+    if (g_panel.renaming >= 0 || g_panel.searchFocus || g_panel.setupNameFocus || !g_panel.setupRenaming.empty() ||
+        g_panel.hexFocus) {
         // Keys type the name (or the search): none of them move around the menu.
-        if (!g_panel.setupRenaming.empty()) {
+        if (g_panel.hexFocus) {
+            // (A colour's hex code: six hex digits; taken as soon as there are six.)
+            const bool entered = TypeInto(g_panel.hexDraft, 7, now);
+            std::string clean;
+            for (char c : g_panel.hexDraft)
+                if (isxdigit(static_cast<unsigned char>(c)) && clean.size() < 6)
+                    clean += static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            g_panel.hexDraft = clean;
+            if (g_panel.pickRow < 0 || g_panel.pickRow >= kRowCount || !focus) {
+                g_panel.hexFocus = false;
+            } else if (clean.size() == 6) {
+                const RowDef& d = kRows[g_panel.pickRow];
+                int& target = g_panel.pickWhich == 0 ? EditConfig().*d.color : EditConfig().*d.color2;
+                const int picked = static_cast<int>(std::strtol(clean.c_str(), nullptr, 16));
+                if (picked != target) {
+                    target = picked;
+                    HexToHsv(picked, g_panel.pickHue, g_panel.pickSat, g_panel.pickVal);
+                    g_panel.dirty = true;
+                }
+            }
+            if (entered)
+                g_panel.hexFocus = false;
+        } else if (!g_panel.setupRenaming.empty()) {
             // (A setup's new name: as a new one's - no spaces: those become '_'. Off its tab: never mind.)
             const bool entered = TypeInto(g_panel.setupRenameDraft, 40, now);
             std::string clean;

@@ -496,6 +496,13 @@ bool SaveConfig()
     }
     // A display choice, shared by the presets.
     ok = ini.Set(L"Other", L"FullscreenWindow", g_config.fullscreenWindow ? L"1" : L"0") && ok;
+    {
+        wchar_t text[16];
+        swprintf_s(text, L"%06X", g_config.menuColor & 0xFFFFFF);
+        ok = ini.Set(L"Other", L"MenuColor", text) && ok;
+        swprintf_s(text, L"%06X", g_config.menuDark & 0xFFFFFF);
+        ok = ini.Set(L"Other", L"MenuDarkColor", text) && ok;
+    }
     ok = WriteTunables(ini, g_config, nullptr) && ok;
     // The presets: which one is live (its settings are the ones above), and the others' own.
     wchar_t active[8];
@@ -1068,6 +1075,17 @@ Config ParseConfig(const Config& base)
     c.fadeMenu         = ReadInt(L"Other", L"FadeMenu", c.fadeMenu) != 0;
     c.menuOpacity      = Clamp(ReadDouble(L"Other", L"MenuOpacity", c.menuOpacity), 0.2, 1.0);
     c.fullscreenWindow = ReadInt(L"Other", L"FullscreenWindow", c.fullscreenWindow) != 0;
+    // (The menu's colours: hex, RRGGBB.)
+    const auto ReadColor = [](const wchar_t* key, int fallback) {
+        char text[64] = "";
+        ReadString(L"Other", key, text);
+        const char* digits = text[0] == '#' ? text + 1 : text;
+        char* end = nullptr;
+        const long value = std::strtol(digits, &end, 16);
+        return end && end - digits == 6 && *end == 0 ? static_cast<int>(value) : fallback;
+    };
+    c.menuColor        = ReadColor(L"MenuColor", c.menuColor);
+    c.menuDark         = ReadColor(L"MenuDarkColor", c.menuDark);
     c.dumpShaders      = ReadInt(L"Graphics", L"DumpShaders", c.dumpShaders) != 0;
 
     // Keep every value inside a range the physics can't blow up with.
