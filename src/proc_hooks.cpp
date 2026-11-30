@@ -3796,7 +3796,7 @@ unsigned RacingFlagsWaving()
     static double startedAt[3] = { -1e9, -1e9, -1e9 }, lastWaved[3] = { -1e9, -1e9, -1e9 };
     // The race itself, for every track (not all have flaggers): the white as the leader starts the last lap,
     // the checkered as the leader finishes (the standings' count); the yellow while a rider is down within
-    // 30 m ahead of you - within 60 degrees of the way you're riding (riding at speed, then all but stopped:
+    // 15 m ahead of you - within 60 degrees of the way you're riding (riding at speed, then all but stopped:
     // gamertags::RidersDown).
     static standings::Board board;
     static unsigned boardVersion = 0;
@@ -3825,7 +3825,7 @@ unsigned RacingFlagsWaving()
     if (haveBoard && !finished && board.clock > 0 && haveMe && (heading[0] != 0 || heading[1] != 0)) {
         static std::vector<std::array<float, 2>> down;
         gamertags::RidersDown(down);
-        const double reach = 30.0 * postfx::GameUnitsPerMetre(), self = 2.0 * postfx::GameUnitsPerMetre();
+        const double reach = 15.0 * postfx::GameUnitsPerMetre(), self = 2.0 * postfx::GameUnitsPerMetre();  // (15 m: the user)
         for (const auto& d : down) {
             const double dx = d[0] - me[0], dz = d[1] - me[2], apart = std::sqrt(dx * dx + dz * dz);
             const bool ahead = apart > 1e-6 && (dx * heading[0] + dz * heading[1]) / apart > 0.5;  // (within 60 degrees)

@@ -2084,7 +2084,7 @@ const RowDef kRows[] = {
     Toggle(kTabGameplay, nullptr,          "Racing flags",              &Config::racingFlags)
         .Help("A yellow, white or checkered card at the left of the screen (the game shows only the blue flag): the "
               "white as the leader starts the last lap, the checkered as the leader finishes, the yellow while a rider "
-              "is down within 30 m ahead of you. One at a time, the newest, for 10 seconds. From the race itself - the "
+              "is down within 15 m ahead of you. One at a time, the newest, for 10 seconds. From the race itself - the "
               "game's Record Demo setting on, as the standings - on every track, and from a track's 3D flaggers too "
               "when it has them. No cost to speak of."),
     Toggle(kTabGameplay, "GAMER TAGS",     "Gamer tags",                &Config::gamerTags)
