@@ -512,6 +512,7 @@ int main(int argc, char** argv)
                 const float n = 0.1f, f = 4000.0f;
                 const float projection[16] = { 0.5625f, 0, 0, 0, 0, 1, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0 };
                 const float turn[9] = { 0, 0, 1, 0, 1, 0, -1, 0, 0 };  // rest -Z to world +X (riding along +X)
+                static const float kIdentity9[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
                 // A rider's bones, its torso at `at`.
                 const auto Bones = [&](V3 at, float positions[27], float rotations[81]) {
                     for (int b = 0; b < 9; ++b) {
@@ -578,6 +579,45 @@ int main(int argc, char** argv)
                     DrawPiece(limbs);
                     if (GetEnvironmentVariableA("MXCAM_TEST_WATCH_DRAWALL", nullptr, 0) > 0)
                         DrawPiece(torsoMesh);  // (the check of the check: drawn by the game, it shows)
+                    // (MXCAM_TEST_FLAG: a flagger's flag ahead - 2 bones, a yellow texture - waved: the racing flags.)
+                    if (GetEnvironmentVariableA("MXCAM_TEST_FLAG", nullptr, 0) > 0) {
+                        using PFN_GenTex = void(APIENTRY*)(GLsizei, GLuint*);
+                        using PFN_BindTex = void(APIENTRY*)(GLenum, GLuint);
+                        using PFN_TexImage = void(APIENTRY*)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
+                        static const auto genTex = reinterpret_cast<PFN_GenTex>(GetProcAddress(dll, "glGenTextures"));
+                        static const auto bindTex = reinterpret_cast<PFN_BindTex>(GetProcAddress(dll, "glBindTexture"));
+                        static const auto texImage = reinterpret_cast<PFN_TexImage>(GetProcAddress(dll, "glTexImage2D"));
+                        static GLuint yellow = 0;
+                        if (!yellow && genTex && bindTex && texImage) {
+                            std::vector<unsigned char> px(32 * 32 * 4);
+                            for (size_t k = 0; k < px.size(); k += 4) {
+                                px[k] = 250;
+                                px[k + 1] = 210;
+                                px[k + 2] = 10;
+                                px[k + 3] = 255;
+                            }
+                            genTex(1, &yellow);
+                            bindTex(GL_TEXTURE_2D, yellow);
+                            texImage(GL_TEXTURE_2D, 0, GL_RGBA, 32, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                        }
+                        if (yellow) {
+                            static const float kFlagCentres[6] = { 3.61f, 0.88f, -1.17f, 2.61f, 0.88f, 0.01f };
+                            const float swing = static_cast<float>(std::sin(t * 18.0));
+                            const float flagBones[6] = { static_cast<float>(ahead.x) - 1.2f, 6.0f + 1.2f * swing, 1004.0f + 1.2f * swing,
+                                                         static_cast<float>(ahead.x), 5.0f, 1004.0f };
+                            float flagRot[18];
+                            for (int b = 0; b < 2; ++b)
+                                memcpy(flagRot + b * 9, kIdentity9, sizeof kIdentity9);
+                            bindTex(GL_TEXTURE_2D, yellow);
+                            glUniform1i(rCount, 2);
+                            glUniform3fv(rCentres, 2, kFlagCentres);
+                            glUniformMatrix3fv(rRot, 2, GL_FALSE, flagRot);
+                            glUniform3fv(rBones, 2, flagBones);
+                            glUniformMatrix4fv(rMv, 1, GL_FALSE, gameView);
+                            DrawPiece(limbs);
+                            bindTex(GL_TEXTURE_2D, 0);
+                        }
+                    }
                     glBindVertexArray(0);
                     if (t > 1.3) {
                         // The lower half of the picture (the rider ahead stays in the upper half).

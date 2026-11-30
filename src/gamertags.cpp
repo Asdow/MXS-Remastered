@@ -27,6 +27,7 @@
 #include "paths.h"
 #include "replayfeed.h"
 #include "standings.h"
+#include <array>
 #include "tilled.h"
 
 namespace mxcam {
@@ -291,6 +292,9 @@ struct Shared {
     std::string         track;            // the track of the recording being written now (under lock)
     std::atomic<unsigned> trackSerial{ 0 };  // one more each time another recording's track is told
     std::atomic<bool>   watching{ false };     // not in the race read: a saved replay, or a race you came to watch
+    std::atomic<bool>   savedReplay{ false };  // (of those: a saved replay)
+    std::atomic<int>    ownSlot{ -1 };         // you in the race read (-1: not in it, or not known)
+    std::vector<std::array<float, 2>> down;    // riders down - crashed - in the race read: where (world x, z; under lock)
 };
 // (Never freed: the thread may still be going as the game closes.)
 Shared& TheShared()
@@ -605,13 +609,21 @@ public:
                 // (Yours is only ever yourself - not the rider beside you, when you aren't in the file - unless
                 // yourself is already someone else drawn: then the one taken for yours, wrongly, is matched
                 // as any other, after (otherAsYours).)
-                const bool otherAsYours = own_[entry.first] && static_cast<int>(s) != OwnSlot();
+                // (Not in the file at all - riding about while others race, or spectating one of them: the rider drawn
+                // as yours is matched only on a near-exact fit, which spectating gives and riding beside someone
+                // doesn't: kOwnUnlisted.)
+                const bool unlisted = own_[entry.first] && OwnSlot() < 0;
+                const bool otherAsYours = own_[entry.first] && OwnSlot() >= 0 && static_cast<int>(s) != OwnSlot();
                 bool close = false;  // (anywhere near where it's drawn, of late)
                 for (auto w = ride.rbegin(); w != ride.rend() && !close; ++w)
                     close = std::hypot(w->x * worldSize - last.x, w->z * worldSize - last.z) < 50.0;
                 if (!close)
                     continue;
-                const double expect = lagCount_[s] >= 3 ? lag_[s] : delayKnown_ ? delay_ : kNoDelay;
+                // (Your own drawn bike against your own recorded way: the recording can have you seconds out of
+                // step with how you're drawn - a race seen 2 s and more apart, where the rider right beside you fit
+                // better and took your name. So searched further back, nothing against the step, and preferred.)
+                const bool ownRecorded = own_[entry.first] && recording.own >= 0 && static_cast<int>(s) == recording.own;
+                const double expect = ownRecorded ? kNoDelay : lagCount_[s] >= 3 ? lag_[s] : delayKnown_ ? delay_ : kNoDelay;
                 const auto Prior = [&](double shift) {
                     return expect == kNoDelay ? 0.0 : 6.0 * std::max(0.0, std::fabs(shift - expect) - 0.12);
                 };
@@ -628,7 +640,7 @@ public:
                         count = n;
                     }
                 };
-                for (double at = kEarliest; at <= kLatest + 1e-9; at += 0.1)
+                for (double at = ownRecorded ? -6.0 : kEarliest; at <= kLatest + 1e-9; at += 0.1)
                     Try(at);
                 if (rated < 1e8)
                     for (double at = shift - 0.08; at <= shift + 0.081; at += 0.02)
@@ -643,13 +655,14 @@ public:
                     second = cost;
                 }
                 const bool mine = had != taken_.end() && had->second == static_cast<int>(s) && !doubt;
-                if (cost < (mine ? 14.0 : 8.0))
+                if (cost < (unlisted ? (mine ? 3.5 : 2.5) : mine ? 14.0 : 8.0))
                     (otherAsYours ? asYours : pairs)
                         .push_back(Pair{ (mine ? rated * 0.7 - 1.0 : rated) - (own_[entry.first] && static_cast<int>(s) == OwnSlot() ? 3.0 : 0.0) -
+                                             (ownRecorded ? 10.0 : 0.0) -
                                              (SkinOf(skins_[entry.first]) == static_cast<int>(s) ? 1.5 : 0.0),
                                          entry.first, static_cast<int>(s), count, shift });
             }
-            if (best < 3.0 && second > best + 6.0)
+            if (best < 3.0 && second > best + 6.0 && !own_[entry.first])  // (not yours: it can be seconds apart)
                 delays.push_back(bestShift);
         }
         // Everyone's usual delay: the middle of the clear ones'.
@@ -720,8 +733,9 @@ public:
         }
         for (double& v : ownVotes_)
             v *= 0.995;
+        // (Only in a race you're in: not in it, whoever yours is matched to is a rider you spectate or rode beside.)
         for (const auto& tk : taken)
-            if (own_[tk.first] && static_cast<size_t>(tk.second) < ownVotes_.size())
+            if (recording.own >= 0 && own_[tk.first] && static_cast<size_t>(tk.second) < ownVotes_.size())
                 ownVotes_[static_cast<size_t>(tk.second)] += 1.0;
         for (size_t s = 0; s < ownVotes_.size(); ++s)
             if (ownSlot_ < 0 ? ownVotes_[s] >= 10.0 : ownVotes_[s] > ownVotes_[static_cast<size_t>(ownSlot_)] + 20.0) {
@@ -1062,6 +1076,11 @@ void Work()
             }
         }
         s.watching = source.replay || (live && m.recording.Ready() && m.recording.own < 0);
+        s.savedReplay = source.replay;
+        // (You: the matcher's vote - your drawn rider's - not the recording's first word, a bot's in a race
+        // against bots. The standings highlight it too.)
+        s.ownSlot = m.recording.Ready() && !source.replay && !s.watching ? m.OwnSlot() : -1;
+        standings::SetOwn(s.ownSlot);
         if (file.IsOpen()) {
             const unsigned long long size = source.replay ? std::min(file.Size(), source.limit) : file.Size();
             if (size < at) {  // started over: a new race, another track
@@ -1146,6 +1165,40 @@ void Work()
             }
             m.recording.fresh.clear();
         }
+        // Riders down (the racing flags' yellow): of the race read, those that were riding at speed (over ~6 m/s
+        // in the 2.4 s before) and have all but stopped in the last 1.2 s - a crash, not a rider sat on the gate.
+        {
+            std::vector<std::array<float, 2>> down;
+            if (live && m.recording.Ready() && s.worldSize > 0) {
+                const double world = s.worldSize;
+                const unsigned recent = static_cast<unsigned>(1.2 * kTicks), before = static_cast<unsigned>(3.6 * kTicks);
+                for (const Rider& r : m.recording.riders) {
+                    if (r.path.size() < 4 || r.path.back().tick + static_cast<unsigned>(kTicks) < m.recording.tick)
+                        continue;  // (gone, or too little of it)
+                    const Where& last = r.path.back();
+                    if (last.tick < before)
+                        continue;
+                    const Where* mid = nullptr;
+                    const Where* first = nullptr;
+                    for (const Where& w : r.path) {
+                        if (!first && w.tick + before >= last.tick)
+                            first = &w;
+                        if (!mid && w.tick + recent >= last.tick)
+                            mid = &w;
+                    }
+                    if (!first || !mid || first == mid || mid->tick <= first->tick || last.tick <= mid->tick)
+                        continue;
+                    const auto Speed = [&](const Where& a, const Where& b) {
+                        const double dx = (b.x - a.x) * world, dz = (b.z - a.z) * world;
+                        return std::sqrt(dx * dx + dz * dz) / ((b.tick - a.tick) / kTicks);
+                    };
+                    if (Speed(*mid, last) < 4.0 && Speed(*first, *mid) > 20.0)
+                        down.push_back({ static_cast<float>(last.x * world), static_cast<float>(last.z * world) });
+                }
+            }
+            const std::lock_guard<std::mutex> hold(s.lock);
+            s.down.swap(down);
+        }
         if (live && (now - grewAt > 5.0 || m.recording.bad)) {
             live = false;
             m.Quiet();
@@ -1204,6 +1257,16 @@ static void KeepGoing()
 }
 
 bool Watching() { return TheShared().watching.load(); }
+bool WatchingSavedReplay() { return TheShared().savedReplay.load(); }
+void RidersDown(std::vector<std::array<float, 2>>& out)
+{
+    Shared& s = TheShared();
+    if (!s.lock.try_lock())
+        return;  // (busy: last frame's kept)
+    out = s.down;
+    s.lock.unlock();
+}
+int OwnSlot() { return TheShared().ownSlot.load(); }
 
 int SlotOf(int i)
 {

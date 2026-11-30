@@ -2081,6 +2081,12 @@ const RowDef kRows[] = {
         .Help("How the standings look. DEFAULT: see-through, no logos - just the riders over the race. MONSTER "
               "SX: the Monster Energy Supercross broadcast's look, with its logo - for streaming races. TOP OF "
               "THE MOTO: black and red, the Top of the Moto Media logo over it."),
+    Toggle(kTabGameplay, nullptr,          "Racing flags",              &Config::racingFlags)
+        .Help("A yellow, white or checkered card at the left of the screen (the game shows only the blue flag): the "
+              "white as the leader starts the last lap, the checkered as the leader finishes, the yellow while a rider "
+              "is down within 30 m ahead of you. One at a time, the newest, for 10 seconds. From the race itself - the "
+              "game's Record Demo setting on, as the standings - on every track, and from a track's 3D flaggers too "
+              "when it has them. No cost to speak of."),
     Toggle(kTabGameplay, "GAMER TAGS",     "Gamer tags",                &Config::gamerTags)
         .Help("The other riders' names over their heads, online and off. They come from the replay the game "
               "records while you play, so the game's own Record Demo setting has to be on. Hidden behind "
@@ -5666,6 +5672,60 @@ void DabIndicatorFrame(HWND window)
     RestoreState(saved);
 }
 
+// ---- Racing flags (Config::racingFlags) -----------------------------------------------------------------
+// A card at the left edge of the screen, halfway down, for each flag a flagger is waving (RacingFlagsWaving):
+// yellow, white, checkered - the checkered on top, then the white, then the yellow.
+void BuildRacingFlags(int width, int height, unsigned flags)
+{
+    (void)width;
+    const float u = height / 1080.0f;
+    const float h = std::round(54 * u), w = std::round(h * 1.5f), gap = std::round(10 * u), edge = std::round(3 * u);
+    const float x = std::round(22 * u);
+    int count = 0;
+    for (unsigned bit : { kFlagCheckered, kFlagWhite, kFlagYellow })
+        count += (flags & bit) ? 1 : 0;
+    float y = std::round(height * 0.42f - (count * h + (count - 1) * gap) * 0.5f);
+    for (unsigned bit : { kFlagCheckered, kFlagWhite, kFlagYellow }) {
+        if (!(flags & bit))
+            continue;
+        Rect(x - edge, y - edge, w + 2 * edge, h + 2 * edge, Rgba(18, 18, 20, 0.95f));
+        if (bit == kFlagCheckered) {
+            constexpr int kAcross = 6, kDown = 4;
+            for (int j = 0; j < kDown; ++j)
+                for (int i = 0; i < kAcross; ++i) {
+                    const float x0 = std::round(x + w * i / kAcross), x1 = std::round(x + w * (i + 1) / kAcross);
+                    const float y0 = std::round(y + h * j / kDown), y1 = std::round(y + h * (j + 1) / kDown);
+                    Rect(x0, y0, x1 - x0, y1 - y0, (i + j) % 2 ? Rgba(16, 16, 18, 1.0f) : Rgba(245, 245, 245, 1.0f));
+                }
+        } else {
+            Rect(x, y, w, h, bit == kFlagWhite ? Rgba(245, 245, 245, 1.0f) : Rgba(252, 212, 0, 1.0f));
+        }
+        y += h + gap;
+    }
+}
+
+void RacingFlagsFrame(HWND window)
+{
+    const unsigned flags = RacingFlagsWaving();
+    if (!flags || !SceneOnScreen() || GameMenuOverScene())
+        return;
+    RECT client;
+    if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
+        return;
+    const int width = client.right, height = client.bottom;
+    const float scale = std::round(Clamp(std::fmin(height / 1080.0f, width / 1440.0f), 0.6f, 2.0f) * 20.0f) / 20.0f;  // (as the menu's)
+    SavedState saved;
+    SaveState(saved);
+    if (EnsureResources(scale)) {
+        g_batch.clear();
+        g_keepRanges.clear();
+        g_clips.clear();
+        BuildRacingFlags(width, height, flags);
+        DrawBatch(width, height);
+    }
+    RestoreState(saved);
+}
+
 // ---- Gamer tags (OverlayNameTags) ----------------------------------------------------------------
 struct TagVertex {
     float    x, y, z, u, v;
@@ -5842,7 +5902,7 @@ void LapTimerUpdate(double now)
     // (And for the lap timer: your place in the race on it.)
     // (And the replay cameras: whether you're watching - a saved replay or a race you're not in.)
     const bool board = boardCfg.standings || (boardCfg.gamerTags && boardCfg.gamerTagPlace) || boardCfg.lapTimer ||
-                       boardCfg.replayCameras;
+                       boardCfg.replayCameras || boardCfg.replayThirdLock || boardCfg.racingFlags;
     gamertags::FeedStandings(board);
     // The track the game's recording names: the lap timer takes it (it can't tell a stadium's tracks
     // apart by their start gate).
@@ -6895,6 +6955,7 @@ void OverlayFrame(HDC dc)
             g_openNotes = true;
         if (!((menuKey && focus) || testOpen || g_openNotes)) {
             DabIndicatorFrame(window);
+            RacingFlagsFrame(window);
             LapTimerFrame(window, now);
             StandingsFrame(window, now);
             StartupHintFrame(window, now);  // (which key opens the menu, for a few seconds after the start)

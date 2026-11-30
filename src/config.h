@@ -245,6 +245,7 @@ struct Config {
     double gamerTagSize     = 1.0;        // 0.5..2: how big
     bool   gamerTagPlace    = true;       // each rider's place in the race in front of the name (standings.h)
     bool   lapTimer         = false;
+    bool   racingFlags      = false;      // a yellow / white / checkered card at the side while a flagger waves one
     bool   standings        = false;  // the top ten of the race (standings.h); where: StandingsPlace
     int    standingsSkin    = 0;      // its look: 0 the default (see-through, no logos), 1 Monster Energy Supercross (broadcasts), 2 Top of the Moto Media
     int    seeThroughDepth  = 1;          // [Debug] SeeThroughDepth=0: see-through draws (trees, the crowd) aren't drawn

@@ -55,6 +55,9 @@ Mode Current();
 // Once a frame, before Update(): whether you're watching (a saved replay or a race you're not in -
 // gamertags::Watching). In the game's first person view then, the replay cameras' mounts film.
 void SetWatching(bool watching);
+// Once a frame too: the game's camera follows a rider other than you (postfx::FollowingOtherRider). The 3rd
+// person lock takes only those - spectating in a race as well - never your own riding.
+void SetFollowingOther(bool other);
 
 // Whether the riders' skeletons and heads are wanted (ObserveSkeleton, ObserveModelview): in a replay
 // of the game's 3rd person camera, or watching with the replay cameras on.

@@ -63,6 +63,7 @@
 #include "hooks.h"
 #include "laptimer.h"
 #include "gamertags.h"
+#include "standings.h"
 #include "lobby_wheels.h"
 #include "log.h"
 #include "overlay.h"
@@ -827,6 +828,7 @@ const GLfloat* CorrectModelview(GLuint program, GLint location, GLsizei count, G
         // (Tests: MXCAM_TEST_WATCHING - watching, without a recording to tell it by.)
         static const bool testWatching = GetEnvironmentVariableA("MXCAM_TEST_WATCHING", nullptr, 0) > 0;
         replay::SetWatching(testWatching || gamertags::Watching());
+        replay::SetFollowingOther(testWatching || postfx::FollowingOtherRider());
         if (cfg.replayCameras || cfg.replayThirdLock || cfg.enabled)
             replayMode = replay::Update(view, camera::ContentTime(), g_camera.correction, g_camera.rotationOnly);
         if (replayMode != replay::Mode::Off) {
@@ -841,8 +843,18 @@ const GLfloat* CorrectModelview(GLuint program, GLint location, GLsizei count, G
             DumpCall("^ CAMERA  %s", text);
         } else if (lookOnly) {
             // The mod off: the look keys alone turn the game's camera (never a replay's).
-            g_camera.haveCorrection = !replay::LooksLikeReplay(view, camera::ContentTime()) &&
-                                      camera::LookOnlyUpdate(view, g_camera.correction);
+            // (Not a replay's - only while watching: riding, the game's own 3rd person camera can hold the replay
+            // camera's look a moment, and the look keys stopped working for a second.)
+            const bool replayCamera = replay::LooksLikeReplay(view, camera::ContentTime()) && gamertags::Watching();
+            {
+                static bool told = false;
+                if (replayCamera != told) {
+                    told = replayCamera;
+                    Log("look: %s", replayCamera ? "the game's replay camera while watching - the look keys leave it alone"
+                                                 : "the look keys turn the game's camera again");
+                }
+            }
+            g_camera.haveCorrection = !replayCamera && camera::LookOnlyUpdate(view, g_camera.correction);
             if (g_camera.haveCorrection) {
                 std::copy(g_camera.correction, g_camera.correction + 16, g_camera.rotationOnly);
                 OrbitOwnRider(view, g_camera.correction);  // (third person; the rotation-only copy stays put)
@@ -1623,12 +1635,20 @@ struct WatchPiece {
 };
 std::vector<WatchPiece> g_watchPieces;
 constexpr size_t kMaxWatchPieces = 64;
-struct WatchHelmet {
+// A rider's helmet: every rigid draw right after a rider's body at its head (the shell, the visor, the
+// goggles...), each with its place on the torso bone (bone -> part) summed over samples.
+struct HelmetPart {
     DeferredCaster caster;
-    GLuint         gear = 0;
-    double         sum[16] = {};       // its place on the torso bone (bone -> helmet), summed over samples
+    double         sum[16] = {};
     int            samples = 0;
 };
+struct WatchHelmet {
+    GLuint                  gear = 0;
+    std::vector<HelmetPart> parts;
+    int                     seen = 0;  // (how often learnt from: the fallback's the most seen)
+};
+constexpr size_t kMaxHelmetParts = 8;
+constexpr int    kMinRiderIndices = 5000;  // a rider drawn whole is tens of thousands (the crowd's figures: a few hundred)
 std::vector<WatchHelmet> g_watchHelmets;
 constexpr size_t kMaxWatchHelmets = 32;
 constexpr int    kHelmetSamples = 120;  // averaged over (riders look about: the average looks ahead)
@@ -1640,7 +1660,8 @@ struct WatchGroup {
     unsigned long long pieces = 0;
     GLuint             gear = 0;
     bool               watched = false;  // the camera in its head: the rider watched
-    bool               helmetLooked = false;
+    bool               helmetLooked = false;  // (its head parts all seen: the draw after them wasn't one)
+    int                indices = 0;           // its pieces' indices so far (a rider: thousands)
     double             torso[16] = {};   // its torso bone (rotation, place)
     double             halfSpan = 0;
 };
@@ -1839,20 +1860,28 @@ void DrawWatchedRest(SkinnedProgram& skin, int current)
         ++pieces;
     }
 
-    // The helmet: one learnt in this rider's gear (else the latest learnt), on its torso.
+    // The helmet: the one learnt in this rider's gear (else the rider's most seen), every part of it, on its torso.
     const WatchHelmet* helmet = nullptr;
     for (const WatchHelmet& h : g_watchHelmets)
-        if (h.samples >= 10 && (!helmet || h.gear == gear))
+        if (h.gear == gear && !h.parts.empty())
             helmet = &h;
-    bool helmetDrawn = false;
+    if (!helmet)
+        for (const WatchHelmet& h : g_watchHelmets)
+            if (!h.parts.empty() && (!helmet || h.seen > helmet->seen))
+                helmet = &h;
+    int helmetDrawn = 0;
     const PFN_UniformMatrix4fv upload = real_glUniformMatrix4fv ? real_glUniformMatrix4fv : real_glUniformMatrix4fvARB;
     if (helmet && upload && skin.modelviewLoc >= 0) {
-        const auto element = g_elementBuffers.find(helmet->caster.vao);
-        if (helmet->caster.program == g_program && (helmet->caster.draw.kind == DrawCall::Arrays ||
-            (element != g_elementBuffers.end() && element->second == helmet->caster.elementBuffer))) {
+        for (const HelmetPart& part : helmet->parts) {
+            if (part.samples < 10)
+                continue;
+            const auto element = g_elementBuffers.find(part.caster.vao);
+            if (part.caster.program != g_program || (part.caster.draw.kind != DrawCall::Arrays &&
+                (element == g_elementBuffers.end() || element->second != part.caster.elementBuffer)))
+                continue;
             double rel[16], model[16], view[16], modelview[16];
             for (int k = 0; k < 16; ++k)
-                rel[k] = helmet->sum[k] / helmet->samples;
+                rel[k] = part.sum[k] / part.samples;
             Orthonormalize(rel);
             rel[3] = rel[7] = rel[11] = 0;
             rel[15] = 1;
@@ -1865,25 +1894,26 @@ void DrawWatchedRest(SkinnedProgram& skin, int current)
                 mv[k] = static_cast<GLfloat>(modelview[k]);
             real_glUniform1i(skin.countLoc, 0);
             upload(skin.modelviewLoc, 1, GL_FALSE, mv);
-            real_glBindVertexArray(helmet->caster.vao);
+            real_glBindVertexArray(part.caster.vao);
             bool switched = false;
             for (int u = 0; u < kTrackedUnits; ++u)
-                if (helmet->caster.textures[u] != g_boundTextures[u]) {
+                if (part.caster.textures[u] != g_boundTextures[u]) {
                     ActiveTextureReal(u);
-                    BindTextureReal(helmet->caster.textures[u]);
+                    BindTextureReal(part.caster.textures[u]);
                     switched = true;
                 }
-            Replay(helmet->caster.draw);
+            Replay(part.caster.draw);
             for (int u = 0; u < kTrackedUnits; ++u)
-                if (helmet->caster.textures[u] != g_boundTextures[u]) {
+                if (part.caster.textures[u] != g_boundTextures[u]) {
                     ActiveTextureReal(u);
                     BindTextureReal(g_boundTextures[u]);
                 }
             if (switched)
                 ActiveTextureReal(g_activeUnit);
-            upload(skin.modelviewLoc, 1, GL_FALSE, skin.usedView);
-            helmetDrawn = true;
+            ++helmetDrawn;
         }
+        if (helmetDrawn)
+            upload(skin.modelviewLoc, 1, GL_FALSE, skin.usedView);
     }
     if (pieces || helmetDrawn) {
         // The game's own again: its vertex array, its bones and their count for this draw.
@@ -1895,11 +1925,12 @@ void DrawWatchedRest(SkinnedProgram& skin, int current)
     }
     if (!g_watchLogged) {
         g_watchLogged = true;
-        Log("replay: the watched rider in the game's first person view: %d piece(s) of its body drawn in (it drew %d), %s "
-            "(%zu pieces and %zu helmets learnt from riders drawn whole)",
-            pieces, Bits(drawn), helmetDrawn ? "and a helmet" : "no helmet yet", g_watchPieces.size(), g_watchHelmets.size());
+        Log("replay: the watched rider in the game's first person view: %d piece(s) of its body drawn in (it drew %d), %d helmet "
+            "part(s)%s (%zu pieces and %zu riders' helmets learnt from riders drawn whole)",
+            pieces, Bits(drawn), helmetDrawn, helmet && helmet->gear == gear ? " in its own gear" : helmet ? " of another rider's" : "",
+            g_watchPieces.size(), g_watchHelmets.size());
     }
-    DumpCall("^ WATCHED RIDER  %d left-out piece(s) drawn in, %s", pieces, helmetDrawn ? "and its helmet" : "no helmet");
+    DumpCall("^ WATCHED RIDER  %d left-out piece(s) drawn in, %d helmet part(s)", pieces, helmetDrawn);
 }
 
 // Every draw of a skinned program while a GoPro mount may film the game's first person view: a rider's
@@ -1966,6 +1997,7 @@ void WatchNoteDraw(SkinnedProgram& skin, bool complete, const DrawCall& draw)
             }
         }
         g.pieces |= 1ull << index;
+        g.indices += draw.count;
         if (g.watched && replay::FilmingWatchedRider()) {
             if (g_watchFilled != g_frameNumber) {
                 g_watchFilled = g_frameNumber;
@@ -1975,10 +2007,12 @@ void WatchNoteDraw(SkinnedProgram& skin, bool complete, const DrawCall& draw)
         }
         return;
     }
-    // A rigid draw: the first one right after a rider's body, above its torso - its helmet.
-    if (bones != 0 || !skin.haveView || !g.open || g.helmetLooked || g.program != g_program || g.watched || !g_haveLobbyView)
+    // Rigid draws right after a rider's body, at its head: its helmet's parts (the first that isn't one ends them).
+    // Only a rider's: drawn whole, thousands of indices (not a crowd's figure of a few hundred).
+    static const bool testRiders = GetEnvironmentVariableA("MXCAM_TEST_WATCHING", nullptr, 0) > 0;  // (tests: riders of a few triangles)
+    if (bones != 0 || !skin.haveView || !g.open || g.helmetLooked || g.program != g_program || g.watched || !g_haveLobbyView ||
+        (g.indices < kMinRiderIndices && !testRiders))
         return;
-    g.helmetLooked = true;
     double raw[16], inverseView[16], model[16];
     for (int k = 0; k < 16; ++k)
         raw[k] = skin.rawView[k];
@@ -1991,31 +2025,152 @@ void WatchNoteDraw(SkinnedProgram& skin, bool complete, const DrawCall& draw)
     const double up = d[0] * t[4] + d[1] * t[5] + d[2] * t[6];
     const double away = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
     const double align = model[0] * t[0] + model[1] * t[1] + model[2] * t[2];
-    if (up < 0.5 * g.halfSpan || away > 2.5 * g.halfSpan || align < 0.4)
+    if (up < 0.5 * g.halfSpan || away > 2.5 * g.halfSpan || align < 0.4) {
+        g.helmetLooked = true;
         return;
+    }
     WatchHelmet* helmet = nullptr;
     for (WatchHelmet& h : g_watchHelmets)
         if (h.gear == g.gear)
             helmet = &h;
     if (!helmet) {
-        if (g_watchHelmets.size() >= kMaxWatchHelmets || !StaticBuffers(draw))
+        if (g_watchHelmets.size() >= kMaxWatchHelmets)
             return;
         g_watchHelmets.emplace_back();
         helmet = &g_watchHelmets.back();
         helmet->gear = g.gear;
-        helmet->caster = MakeCaster(draw, skin.modelviewLoc, -1);
-        Log("replay: learnt a rider's helmet (%d indices, %.2f half-spans above its torso bone) for the watched rider's view",
-            draw.count, up / g.halfSpan);
     }
-    if (helmet->samples >= kHelmetSamples)
+    const auto element = g_elementBuffers.find(g_vao);
+    const GLuint elements = element != g_elementBuffers.end() ? element->second : 0;
+    HelmetPart* part = nullptr;
+    for (HelmetPart& p : helmet->parts)
+        if (p.caster.vao == g_vao && p.caster.elementBuffer == elements && p.caster.draw.count == draw.count &&
+            p.caster.draw.indices == draw.indices && p.caster.draw.first == draw.first)
+            part = &p;
+    if (!part) {
+        if (helmet->parts.size() >= kMaxHelmetParts || !StaticBuffers(draw))
+            return;
+        helmet->parts.emplace_back();
+        part = &helmet->parts.back();
+        part->caster = MakeCaster(draw, skin.modelviewLoc, -1);
+        Log("replay: learnt a part of a rider's helmet (%d indices, %.2f half-spans above its torso bone; %zu part(s) of that rider's) "
+            "for the watched rider's view", draw.count, up / g.halfSpan, helmet->parts.size());
+    }
+    ++helmet->seen;
+    if (part->samples >= kHelmetSamples)
         return;
     double inverseTorso[16], rel[16];
     if (!WatchInverse(g.torso, inverseTorso))
         return;
     WatchMul(inverseTorso, model, rel);
     for (int k = 0; k < 16; ++k)
-        helmet->sum[k] += rel[k];
-    ++helmet->samples;
+        part->sum[k] += rel[k];
+    ++part->samples;
+}
+
+// ---- Racing flags (Config::racingFlags) ----------------------------------------------------------------
+// The tracks' 3D flaggers (frills.js: statues posed by the track's script) hold flags: a small mesh of 2
+// bones, one texture per colour (flaggreen, flagwhite, flagchecker, the yellow flaggers' own). The finisher's
+// are always drawn: which one is shown is its pose - waving, idle, crossed, or on the ground. So: each such
+// draw's texture sorted by its colours (read back once), and the flag's cloth (its two bones apart) seen
+// sweeping about over the last second - the wave - or not. Per draw: a lookup and a few numbers.
+enum FlagColour { kFlagNotYet = -1, kFlagOther = 0, kFlagIsYellow, kFlagIsWhite, kFlagIsCheckered, kFlagIsGreen };
+std::unordered_map<GLuint, int> g_flagColours;  // texture -> FlagColour
+struct WavedFlag {
+    GLuint   texture = 0;
+    float    at[3] = {};      // where it's drawn (its model's origin, the world): which flag it is
+    float    rest = 1;        // its two bones apart at rest
+    float    samples[48][3] = {};
+    double   times[48] = {};
+    int      count = 0, next = 0;
+    double   lastSeen = -1, wavedAt = -1e9;
+    bool     waving = false, logged = false;
+};
+std::vector<WavedFlag> g_wavedFlags;
+int ClassifyFlagTexture(GLuint texture);
+double FlagClock()
+{
+    static LARGE_INTEGER frequency{};
+    if (!frequency.QuadPart)
+        QueryPerformanceFrequency(&frequency);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return static_cast<double>(now.QuadPart) / static_cast<double>(frequency.QuadPart);
+}
+
+void NoteFlagDraw(const SkinnedProgram& skin, const DrawCall& draw)
+{
+    if (skin.bones != 2 || draw.count > 2000 || skin.positions < 2 || skin.centres < 2 || !g_haveLobbyView)
+        return;
+    const GLuint texture = g_boundTextures[0];
+    auto known = g_flagColours.find(texture);
+    if (known == g_flagColours.end())
+        known = g_flagColours.emplace(texture, ClassifyFlagTexture(texture)).first;
+    const int colour = known->second;
+    if (colour != kFlagIsYellow && colour != kFlagIsWhite && colour != kFlagIsCheckered)
+        return;
+    // Where it's drawn: its model's origin in the world (its bones are its model's own).
+    double inverse[16], raw[16], model[16];
+    for (int k = 0; k < 16; ++k)
+        raw[k] = skin.rawView[k];
+    if (!WatchInverse(g_lobbyView, inverse))
+        return;
+    WatchMul(inverse, raw, model);
+    const float at[3] = { static_cast<float>(model[12]), static_cast<float>(model[13]), static_cast<float>(model[14]) };
+    WavedFlag* flag = nullptr;
+    for (WavedFlag& f : g_wavedFlags)
+        if (f.texture == texture && std::fabs(f.at[0] - at[0]) + std::fabs(f.at[1] - at[1]) + std::fabs(f.at[2] - at[2]) < 3.0f)
+            flag = &f;
+    const double now = FlagClock();
+    if (!flag) {
+        if (g_wavedFlags.size() >= 32) {
+            // (The one seen longest ago makes way.)
+            size_t oldest = 0;
+            for (size_t i = 1; i < g_wavedFlags.size(); ++i)
+                if (g_wavedFlags[i].lastSeen < g_wavedFlags[oldest].lastSeen)
+                    oldest = i;
+            g_wavedFlags.erase(g_wavedFlags.begin() + static_cast<long>(oldest));
+        }
+        g_wavedFlags.emplace_back();
+        flag = &g_wavedFlags.back();
+        flag->texture = texture;
+        std::copy(at, at + 3, flag->at);
+        const float* c = skin.centre;
+        flag->rest = std::fmax(0.1f, std::sqrt((c[0] - c[3]) * (c[0] - c[3]) + (c[1] - c[4]) * (c[1] - c[4]) + (c[2] - c[5]) * (c[2] - c[5])));
+    }
+    if (now - flag->lastSeen < 0.004)
+        return;  // (drawn twice this frame: the shadow's, a second pass)
+    flag->lastSeen = now;
+    // Its cloth: the one bone from the other, kept for a second.
+    const float* b = skin.position;
+    const float v[3] = { b[0] - b[3], b[1] - b[4], b[2] - b[5] };
+    std::copy(v, v + 3, flag->samples[flag->next]);
+    flag->times[flag->next] = now;
+    flag->next = (flag->next + 1) % 48;
+    flag->count = std::min(flag->count + 1, 48);
+    float spread = 0;
+    for (int i = 0; i < flag->count; ++i) {
+        if (now - flag->times[i] > 1.0)
+            continue;
+        const float dx = flag->samples[i][0] - v[0], dy = flag->samples[i][1] - v[1], dz = flag->samples[i][2] - v[2];
+        spread = std::fmax(spread, std::sqrt(dx * dx + dy * dy + dz * dz));
+    }
+    // Waved: swept about by over half its length within the second (idle sways a little; on the ground, crossed:
+    // still).
+    const bool waving = spread > 0.5f * flag->rest;
+    if (waving)
+        flag->wavedAt = now;
+    if (waving != flag->waving || !flag->logged) {
+        static int logs = 0;
+        if (logs < 40) {
+            ++logs;
+            static const char* const kNames[] = { "other", "yellow", "white", "checkered", "green" };
+            Log("racing flags: the %s flag at %.0f %.0f %.0f %s (swept %.2f of its length in the last second)", kNames[colour],
+                at[0], at[1], at[2], waving ? "waving" : "not waving", spread / flag->rest);
+        }
+        flag->logged = true;
+    }
+    flag->waving = waving;
 }
 
 // Right before each draw: for your own rider, swap in the hidden torso; otherwise make sure the
@@ -2033,6 +2188,8 @@ void PrepareSkinnedDraw(const DrawCall& draw)
         static const GLfloat zero[3] = { 0, 0, 0 }, identity[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
         postfx::NoteSkeleton(g_program, zero, zero, identity, false, 1, skin->rawView);
     }
+    if (complete && bones == 2 && GetConfig().racingFlags)  // (a flagger's flag?)
+        NoteFlagDraw(*skin, draw);
     // (A GoPro mount watching the game's first person view: the watched rider's left-out pieces.)
     if (replay::Collecting())
         WatchNoteDraw(*skin, complete, draw);
@@ -3439,9 +3596,368 @@ void* WrapProc(const char* name, void* real)
     return match->wrapper;
 }
 
+// ---- F11: what's drawn around the figures with bones (the flaggers and their flags) -----------------
+// For the racing flags: on the frame after F11, every draw near a figure drawn with bones - its own
+// pieces (by their bones) and anything else within reach of it - with its textures, and each texture's
+// colours read back once at the frame's end: MXS_REMASTERED_flags.txt. Nothing at all on other frames.
+struct FlagReportDraw {
+    GLuint program = 0, vao = 0, tex0 = 0, tex1 = 0;
+    int    count = 0, bones = 0;
+    bool   skinned = false;
+    double pos[3] = {};   // world: the bones' middle (skinned), else the model's origin
+    float  sig[3] = {};   // (skinned: its first bone's place, the same for a figure's every piece)
+};
+std::vector<FlagReportDraw> g_flagReportDraws;
+unsigned g_flagReportFrame = 0;  // the frame to look at (0: none)
+
+void NoteFlagReportDraw()
+{
+    if (g_flagReportFrame != g_frameNumber || g_flagReportDraws.size() >= 8192)
+        return;
+    FlagReportDraw d;
+    d.program = g_program;
+    d.vao = g_vao;
+    d.tex0 = g_boundTextures[0];
+    d.tex1 = g_boundTextures[1];
+    const SkinnedProgram* skin = FindSkinned(g_program);
+    if (skin && skin->bones > 0 && skin->positions >= skin->bones) {
+        d.skinned = true;
+        d.bones = skin->bones;
+        for (int b = 0; b < skin->bones; ++b)
+            for (int k = 0; k < 3; ++k)
+                d.pos[k] += skin->position[b * 3 + k] / skin->bones;
+        std::copy(skin->position, skin->position + 3, d.sig);
+    } else {
+        const auto mv = g_programModelview.find(g_program);
+        if (mv == g_programModelview.end() || mv->second.frame != g_frameNumber || mv->second.kind != ModelviewKind::Scene ||
+            !g_haveLobbyView)
+            return;
+        double inverse[16], raw[16], model[16];
+        for (int k = 0; k < 16; ++k)
+            raw[k] = mv->second.raw[k];
+        if (!WatchInverse(g_lobbyView, inverse))
+            return;
+        WatchMul(inverse, raw, model);
+        for (int k = 0; k < 3; ++k)
+            d.pos[k] = model[12 + k];
+    }
+    g_flagReportDraws.push_back(d);
+}
+
+void NoteFlagReportCount(int count)
+{
+    if (g_flagReportFrame == g_frameNumber && !g_flagReportDraws.empty())
+        g_flagReportDraws.back().count = count;
+}
+
+// A texture's colours (its smallest level of at most 64 across, else its full size): the average, and the
+// shares of yellow, white, black, blue, red, green and orange texels.
+std::string TextureColours(GLuint texture)
+{
+    using PFN_GetInt = void(APIENTRY*)(GLenum, GLint*);
+    using PFN_LevelInt = void(APIENTRY*)(GLenum, GLint, GLenum, GLint*);
+    using PFN_GetTexImage = void(APIENTRY*)(GLenum, GLint, GLenum, GLenum, void*);
+    static const auto getInt = reinterpret_cast<PFN_GetInt>(GetRealGLFunction("glGetIntegerv"));
+    static const auto levelInt = reinterpret_cast<PFN_LevelInt>(GetRealGLFunction("glGetTexLevelParameteriv"));
+    static const auto getImage = reinterpret_cast<PFN_GetTexImage>(GetRealGLFunction("glGetTexImage"));
+    if (!texture || !getInt || !levelInt || !getImage)
+        return "(none)";
+    GLint before = 0;
+    getInt(0x8069 /* GL_TEXTURE_BINDING_2D */, &before);
+    BindTextureReal(texture);
+    GLint w = 0, h = 0, level = 0;
+    levelInt(GL_TEXTURE_2D, 0, 0x1000 /* GL_TEXTURE_WIDTH */, &w);
+    levelInt(GL_TEXTURE_2D, 0, 0x1001 /* GL_TEXTURE_HEIGHT */, &h);
+    const GLint fullW = w, fullH = h;
+    while ((w > 64 || h > 64) && level < 12) {
+        GLint lw = 0, lh = 0;
+        levelInt(GL_TEXTURE_2D, level + 1, 0x1000, &lw);
+        levelInt(GL_TEXTURE_2D, level + 1, 0x1001, &lh);
+        if (lw <= 0 || lh <= 0)
+            break;  // (no smaller level: this one)
+        ++level;
+        w = lw;
+        h = lh;
+    }
+    char text[256];
+    if (w <= 0 || h <= 0 || static_cast<long long>(w) * h > 4096LL * 4096LL) {
+        BindTextureReal(static_cast<GLuint>(before));
+        snprintf(text, sizeof text, "%dx%d (not read)", fullW, fullH);
+        return text;
+    }
+    std::vector<unsigned char> px(static_cast<size_t>(w) * h * 4);
+    getImage(GL_TEXTURE_2D, level, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    BindTextureReal(static_cast<GLuint>(before));
+    double sum[3] = {};
+    int yellow = 0, white = 0, black = 0, blue = 0, red = 0, green = 0, orange = 0, n = 0;
+    for (size_t i = 0; i + 3 < px.size(); i += 4) {
+        if (px[i + 3] < 64)
+            continue;  // (cut out)
+        const int r = px[i], g = px[i + 1], b = px[i + 2];
+        sum[0] += r;
+        sum[1] += g;
+        sum[2] += b;
+        ++n;
+        yellow += r > 150 && g > 130 && b < 100;
+        white += r > 190 && g > 190 && b > 190;
+        black += r < 50 && g < 50 && b < 50;
+        blue += b > 130 && r < 100 && g < 160;
+        red += r > 150 && g < 80 && b < 80;
+        green += g > 130 && r < 110 && b < 110;
+        orange += r > 190 && g > 80 && g < 160 && b < 70;
+    }
+    if (n == 0) {
+        snprintf(text, sizeof text, "%dx%d all cut out", fullW, fullH);
+        return text;
+    }
+    snprintf(text, sizeof text, "%dx%d (read at %dx%d): average %3.0f %3.0f %3.0f  yellow %3.0f%% white %3.0f%% black %3.0f%% blue %3.0f%% "
+             "red %3.0f%% green %3.0f%% orange %3.0f%%",
+             fullW, fullH, w, h, sum[0] / n, sum[1] / n, sum[2] / n, 100.0 * yellow / n, 100.0 * white / n, 100.0 * black / n,
+             100.0 * blue / n, 100.0 * red / n, 100.0 * green / n, 100.0 * orange / n);
+    return text;
+}
+
+namespace {
+
+// A flag's texture by its colours (at its level of at most 256 across, read back once): yellow, white,
+// checkered (dark and light squares), green, or something else.
+int ClassifyFlagTexture(GLuint texture)
+{
+    using PFN_GetInt = void(APIENTRY*)(GLenum, GLint*);
+    using PFN_LevelInt = void(APIENTRY*)(GLenum, GLint, GLenum, GLint*);
+    using PFN_GetTexImage = void(APIENTRY*)(GLenum, GLint, GLenum, GLenum, void*);
+    static const auto getInt = reinterpret_cast<PFN_GetInt>(GetRealGLFunction("glGetIntegerv"));
+    static const auto levelInt = reinterpret_cast<PFN_LevelInt>(GetRealGLFunction("glGetTexLevelParameteriv"));
+    static const auto getImage = reinterpret_cast<PFN_GetTexImage>(GetRealGLFunction("glGetTexImage"));
+    if (!texture || !getInt || !levelInt || !getImage)
+        return kFlagOther;
+    GLint before = 0, active = 0;
+    getInt(0x84E0 /* GL_ACTIVE_TEXTURE */, &active);
+    ActiveTextureReal(0);
+    getInt(0x8069 /* GL_TEXTURE_BINDING_2D */, &before);
+    BindTextureReal(texture);
+    GLint w = 0, h = 0, level = 0;
+    levelInt(GL_TEXTURE_2D, 0, 0x1000, &w);
+    levelInt(GL_TEXTURE_2D, 0, 0x1001, &h);
+    while ((w > 256 || h > 256) && level < 12) {
+        GLint lw = 0, lh = 0;
+        levelInt(GL_TEXTURE_2D, level + 1, 0x1000, &lw);
+        levelInt(GL_TEXTURE_2D, level + 1, 0x1001, &lh);
+        if (lw <= 0 || lh <= 0)
+            break;
+        ++level;
+        w = lw;
+        h = lh;
+    }
+    int result = kFlagOther;
+    if (w > 0 && h > 0 && static_cast<long long>(w) * h <= 1024LL * 1024LL) {
+        std::vector<unsigned char> px(static_cast<size_t>(w) * h * 4);
+        getImage(GL_TEXTURE_2D, level, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        int n = 0, yellow = 0, green = 0, light = 0, dark = 0;
+        for (size_t i = 0; i + 3 < px.size(); i += 4) {
+            if (px[i + 3] < 64)
+                continue;
+            const int r = px[i], g = px[i + 1], b = px[i + 2], lum = (r * 3 + g * 6 + b) / 10;
+            ++n;
+            yellow += r > 150 && g > 130 && b < 100;
+            green += g > 120 && r < 120 && b < 120;
+            light += lum > 160 && std::abs(r - b) < 60;
+            dark += lum < 90;
+        }
+        if (n > 0) {
+            const double Y = double(yellow) / n, G = double(green) / n, L = double(light) / n, D = double(dark) / n;
+            result = Y > 0.35 ? kFlagIsYellow : G > 0.35 ? kFlagIsGreen : (L > 0.2 && D > 0.2) ? kFlagIsCheckered
+                   : L > 0.45 ? kFlagIsWhite : kFlagOther;
+            static int logs = 0;
+            if (logs < 24) {
+                ++logs;
+                static const char* const kNames[] = { "other", "yellow", "white", "checkered", "green" };
+                Log("racing flags: a flag's texture %u (%dx%d): yellow %.0f%%, green %.0f%%, light %.0f%%, dark %.0f%% - %s", texture, w, h,
+                    100 * Y, 100 * G, 100 * L, 100 * D, kNames[result]);
+            }
+        }
+    }
+    BindTextureReal(static_cast<GLuint>(before));
+    ActiveTextureReal(active - 0x84C0);
+    return result;
+}
+
+}  // namespace
+
+// The flag to show: one at a time, the newest - each shown for 10 s from when it first appeared (a flag waved
+// on and on isn't shown again till it has stopped for 10 s; the user: "the flags should disappear like 10
+// seconds after first appearing", and not stack).
+unsigned RacingFlagsWaving()
+{
+    if (!GetConfig().racingFlags)
+        return 0;
+    const double now = FlagClock();
+    static const unsigned kBits[3] = { kFlagYellow, kFlagWhite, kFlagCheckered };
+    static double startedAt[3] = { -1e9, -1e9, -1e9 }, lastWaved[3] = { -1e9, -1e9, -1e9 };
+    // The race itself, for every track (not all have flaggers): the white as the leader starts the last lap,
+    // the checkered as the leader finishes (the standings' count); the yellow while a rider is down within
+    // 30 m ahead of you - within 60 degrees of the way you're riding (riding at speed, then all but stopped:
+    // gamertags::RidersDown).
+    static standings::Board board;
+    static unsigned boardVersion = 0;
+    const bool haveBoard = standings::Current(board, boardVersion);
+    const bool finished = haveBoard && (board.phase == standings::kFinished || (!board.rows.empty() && board.rows.front().finished));
+    const bool lastLap = haveBoard && !finished && board.clock > 0 && board.toGo == 1;
+    // The way you're riding: from where your rider has been (kept while you're all but stopped).
+    static double lastAt[3] = {}, heading[2] = { 0, 0 }, lastTime = -1;
+    double me[3];
+    const bool haveMe = postfx::OwnPosition(me);
+    if (haveMe) {
+        const double dt = lastTime >= 0 ? now - lastTime : 0.0;
+        const double dx = me[0] - lastAt[0], dz = me[2] - lastAt[2], moved = std::sqrt(dx * dx + dz * dz);
+        const double u = postfx::GameUnitsPerMetre();
+        if (dt > 0.05 && dt < 1.0 && moved > 0.5 * u * dt && moved < 60.0 * u * dt) {  // (riding: over 0.5 m/s)
+            heading[0] = dx / moved;
+            heading[1] = dz / moved;
+        }
+        if (dt > 0.05 || lastTime < 0) {
+            std::copy(me, me + 3, lastAt);
+            lastTime = now;
+        }
+    }
+    bool riderDown = false;
+    double downAhead = 0;
+    if (haveBoard && !finished && board.clock > 0 && haveMe && (heading[0] != 0 || heading[1] != 0)) {
+        static std::vector<std::array<float, 2>> down;
+        gamertags::RidersDown(down);
+        const double reach = 30.0 * postfx::GameUnitsPerMetre(), self = 2.0 * postfx::GameUnitsPerMetre();
+        for (const auto& d : down) {
+            const double dx = d[0] - me[0], dz = d[1] - me[2], apart = std::sqrt(dx * dx + dz * dz);
+            const bool ahead = apart > 1e-6 && (dx * heading[0] + dz * heading[1]) / apart > 0.5;  // (within 60 degrees)
+            if (apart < reach && apart > self && ahead) {  // (not yourself, down)
+                riderDown = true;
+                downAhead = apart / postfx::GameUnitsPerMetre();
+            }
+        }
+    }
+    // (Told in the log as each starts - and why the race can't tell yet - for an F11 to show.)
+    {
+        static bool wasDown = false, wasLast = false, wasFinished = false;
+        static int knew = -1;
+        const int knows = !haveBoard ? 0 : board.clock <= 0 ? 1 : 2;
+        if (knows != knew) {
+            knew = knows;
+            Log("racing flags: from the race: %s", knows == 0 ? "no race counted yet (the standings need the game's Record Demo on and "
+                                                                "the track's timing gates known)"
+                                                  : knows == 1 ? "the race counted, its gate not dropped yet"
+                                                               : "the race running");
+        }
+        if (riderDown && !wasDown)
+            Log("racing flags: yellow - a rider down %.0f m ahead of you", downAhead);
+        if (lastLap && !wasLast)
+            Log("racing flags: white - the leader's last lap (lap %d, %d to go, %.0f s in)", board.lap, board.toGo, board.clock);
+        if (finished && !wasFinished)
+            Log("racing flags: checkered - the leader has finished (lap %d, %.0f s in)", board.lap, board.clock);
+        wasDown = riderDown;
+        wasLast = lastLap;
+        wasFinished = finished;
+    }
+    const bool fromRace[3] = { riderDown, lastLap, finished };
+    for (int c = 0; c < 3; ++c) {
+        bool waving = fromRace[c];  // (and any flag of this colour seen waving in the last 1.5 s)
+        for (const WavedFlag& f : g_wavedFlags) {
+            const auto colour = g_flagColours.find(f.texture);
+            if (colour != g_flagColours.end() && colour->second == kFlagIsYellow + c && now - f.wavedAt <= 1.5)
+                waving = true;
+        }
+        if (waving) {
+            if (now - lastWaved[c] > 10.0)
+                startedAt[c] = now;  // (a new one: not waved for 10 s before)
+            lastWaved[c] = now;
+        }
+    }
+    int newest = -1;
+    for (int c = 0; c < 3; ++c)
+        if (now - startedAt[c] < 10.0 && (newest < 0 || startedAt[c] > startedAt[newest]))
+            newest = c;
+    return newest >= 0 ? kBits[newest] : 0u;
+}
+
+void WriteFlagReport()
+{
+    g_flagReportFrame = 0;
+    wchar_t path[1024];
+    swprintf_s(path, L"%sMXS_REMASTERED_flags.txt", LogDirectory());
+    FILE* out = _wfsopen(path, L"w", _SH_DENYWR);
+    if (!out) {
+        g_flagReportDraws.clear();
+        return;
+    }
+    double eye[3] = {};
+    if (g_haveLobbyView) {
+        double inverse[16];
+        if (WatchInverse(g_lobbyView, inverse))
+            for (int k = 0; k < 3; ++k)
+                eye[k] = inverse[12 + k];
+    }
+    fprintf(out, "MXS Remastered: what was drawn around the figures with bones (the flaggers, the riders), the frame after F11\n");
+    fprintf(out, "camera at %.1f %.1f %.1f; %zu draws looked at\n\n", eye[0], eye[1], eye[2], g_flagReportDraws.size());
+    // The figures: one per set of bones (its pieces share it).
+    struct Figure { float sig[3]; double pos[3]; std::vector<size_t> pieces; };
+    std::vector<Figure> figures;
+    for (size_t i = 0; i < g_flagReportDraws.size(); ++i) {
+        const FlagReportDraw& d = g_flagReportDraws[i];
+        if (!d.skinned)
+            continue;
+        Figure* f = nullptr;
+        for (Figure& g : figures)
+            if (g.sig[0] == d.sig[0] && g.sig[1] == d.sig[1] && g.sig[2] == d.sig[2])
+                f = &g;
+        if (!f) {
+            figures.push_back(Figure{ { d.sig[0], d.sig[1], d.sig[2] }, { d.pos[0], d.pos[1], d.pos[2] }, {} });
+            f = &figures.back();
+        }
+        f->pieces.push_back(i);
+    }
+    std::vector<std::pair<GLuint, std::string>> colours;  // (each texture read once)
+    const auto Colours = [&](GLuint tex) -> const std::string& {
+        for (const auto& c : colours)
+            if (c.first == tex)
+                return c.second;
+        colours.emplace_back(tex, TextureColours(tex));
+        return colours.back().second;
+    };
+    const auto Line = [&](const char* what, size_t i, double from) {
+        const FlagReportDraw& d = g_flagReportDraws[i];
+        fprintf(out, "    %s #%zu: program %u, vertex array %u, %d indices, %d bones, %.1f units off; texture %u: %s", what, i, d.program,
+                d.vao, d.count, d.bones, from, d.tex0, Colours(d.tex0).c_str());
+        if (d.tex1)
+            fprintf(out, "; unit 1 texture %u", d.tex1);
+        fprintf(out, "\n");
+    };
+    for (size_t f = 0; f < figures.size(); ++f) {
+        const Figure& fig = figures[f];
+        const double dx = fig.pos[0] - eye[0], dy = fig.pos[1] - eye[1], dz = fig.pos[2] - eye[2];
+        fprintf(out, "figure %zu at %.1f %.1f %.1f (%.0f units from the camera), %zu piece(s):\n", f, fig.pos[0], fig.pos[1],
+                fig.pos[2], std::sqrt(dx * dx + dy * dy + dz * dz), fig.pieces.size());
+        for (size_t i : fig.pieces)
+            Line("piece", i, 0.0);
+        // Anything else drawn within 12 units (about 3.7 m) of it.
+        for (size_t i = 0; i < g_flagReportDraws.size(); ++i) {
+            const FlagReportDraw& d = g_flagReportDraws[i];
+            if (d.skinned)
+                continue;
+            const double ex = d.pos[0] - fig.pos[0], ey = d.pos[1] - fig.pos[1], ez = d.pos[2] - fig.pos[2];
+            const double off = std::sqrt(ex * ex + ey * ey + ez * ez);
+            if (off < 12.0)
+                Line("near", i, off);
+        }
+        fprintf(out, "\n");
+    }
+    fclose(out);
+    Log("flags: F11 report written to MXS_REMASTERED_flags.txt (%zu figures, %zu textures read)", figures.size(), colours.size());
+    g_flagReportDraws.clear();
+}
+
 bool g_logHeavyCasters = false;  // (F11: the heaviest held-back shadow casters of the next frame, logged)
 void StartTrace(double seconds)
 {
+    g_flagReportFrame = g_frameNumber + 1;  // (and what's drawn around the flaggers, the next whole frame)
     if (g_trace)
         return;
     g_logHeavyCasters = true;
@@ -8360,6 +8876,10 @@ bool NoteDrawInner(const DrawCall& draw, bool timed)
         }
         if (LeaveOutGameOverlay(draw))
             return false;
+        if (g_flagReportFrame == g_frameNumber) {  // (F11: around the flaggers)
+            NoteFlagReportDraw();
+            NoteFlagReportCount(draw.count);
+        }
         if (IsDumping()) {
             const auto mv = g_programModelview.find(g_program);
             const bool fresh = mv != g_programModelview.end() && mv->second.frame == g_frameNumber;
@@ -8485,6 +9005,8 @@ bool EndShaderFrame()
     const Config& endCfg = GetConfig();
     replay::EndFrame(camera::ContentTime(),
                      captured && (endCfg.enabled || endCfg.replayCameras || endCfg.replayThirdLock));
+    if (g_flagReportFrame != 0 && g_flagReportFrame == g_frameNumber)
+        WriteFlagReport();
     camera::FrameTick();
     // The game has no look keys: the controller (the binds on the KEYBINDS tab, the d-pad unless
     // changed) turns the head for the next frame. Polled while the menu is open too, for binding.

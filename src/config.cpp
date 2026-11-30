@@ -425,6 +425,7 @@ std::vector<TunableValue> Tunables(const Config& c)
         { L"Other",     L"HideCursor",           c.hideCursor ? 1.0 : 0.0 },
         { L"Other",     L"DabIndicator",         c.dabIndicator ? 1.0 : 0.0 },
         { L"Other",     L"LapTimer",             c.lapTimer ? 1.0 : 0.0 },
+        { L"Other",     L"RacingFlags",          c.racingFlags ? 1.0 : 0.0 },
         { L"Other",     L"Standings",            c.standings ? 1.0 : 0.0 },
         { L"Other",     L"StandingsSkin",        static_cast<double>(c.standingsSkin) },
         { L"Other",     L"GamerTags",            c.gamerTags ? 1.0 : 0.0 },
@@ -672,6 +673,7 @@ void CopyTunables(const Config& from, Config& to)
     to.hideCursor           = from.hideCursor;
     to.dabIndicator         = from.dabIndicator;
     to.lapTimer             = from.lapTimer;
+    to.racingFlags          = from.racingFlags;
     to.standings            = from.standings;
     to.standingsSkin        = from.standingsSkin;
     to.gamerTags            = from.gamerTags;
@@ -1060,6 +1062,7 @@ Config ParseConfig(const Config& base)
     c.hideCursor       = ReadInt(L"Other", L"HideCursor", c.hideCursor) != 0;
     c.dabIndicator     = ReadInt(L"Other", L"DabIndicator", c.dabIndicator) != 0;
     c.lapTimer         = ReadInt(L"Other", L"LapTimer", c.lapTimer) != 0;
+    c.racingFlags      = ReadInt(L"Other", L"RacingFlags", c.racingFlags) != 0;
     c.standings        = ReadInt(L"Other", L"Standings", c.standings) != 0;
     c.standingsSkin    = Clamp(ReadInt(L"Other", L"StandingsSkin", c.standingsSkin), 0, 2);
     c.gamerTags        = ReadInt(L"Other", L"GamerTags", c.gamerTags) != 0;

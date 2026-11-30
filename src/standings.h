@@ -83,6 +83,10 @@ int  Watched();
 // watching; false when not known (not counted yet).
 bool OwnPlace(int& place, int& of);
 
+// You in the race, as the gamer tags' matcher has it (your drawn rider; -1 not known: the recording's word).
+// In a race against bots the recording's first rider can be a bot's.
+void SetOwn(int slot);
+
 // A rider's laps as the board has counted them (for the lap timer, while watching): the lap it's on (1 the
 // first), this lap so far (seconds; -1 not known - taken up mid-race), its gates passed this lap and the
 // lap's gates, its best whole lap (-1 none), how far behind (+) or ahead of that best it was at its last

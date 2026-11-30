@@ -158,6 +158,10 @@ bool OwnRiderForLook(double inEye[3]);
 // Whether the game's camera is a third person one (metres from your rider, not in its head: FindOwnRider,
 // with some hysteresis), as last seen - within the last half second (false: first person, or not known).
 bool ThirdPersonCamera();
+
+// The rider the game's camera follows is someone other than you (a rider of the race who isn't you, or
+// anyone in a saved replay) - known while the 3rd person lock is on (Config::replayThirdLock).
+bool FollowingOtherRider();
 // F11: the gamer tags' next frame told into the log - each named rider's tag drawn, or why not.
 void RequestTagsReport();
 

@@ -7,6 +7,9 @@
 //   game's thread only follows the riders it draws from frame to frame (a few microseconds).
 #pragma once
 
+#include <array>
+#include <vector>
+
 #include <cstddef>
 #include <string>
 
@@ -52,6 +55,13 @@ int SlotOf(int i);
 // Watching: a saved replay, or a race you came to watch (you're not in its recording) - the rider the camera
 // follows is then "yours" to the standings and the lap timer (postfx.cpp picks it).
 bool Watching();
+// Of those, a saved replay; and you in the race being recorded (-1: not in it - joined late, watching -
+// or not known yet).
+bool WatchingSavedReplay();
+// The riders of the race being recorded who are down - crashed: riding at speed a moment ago, all but stopped
+// now (world x, z; game units). For the racing flags' yellow. Left as it was when the thread is busy.
+void RidersDown(std::vector<std::array<float, 2>>& out);
+int OwnSlot();
 
 // For tests: the recorded file's bytes as they're written, and the matching, without the thread.
 void TestStart(double worldSize);

@@ -2205,9 +2205,12 @@ void FindOwnRider(double dt)
         // passing close by (or a lost frame) took over, and the look keys then swung the camera round
         // that rider's bike. So: if the rider followed has left the spot and another is in it, that one.
         // (A camera change - another view, a respawn - moves the spot: it's learnt again.)
+        // (The spot first: the game's chase camera keeps you there whatever else passes. Followed by your way
+        // alone, a rider passing close - or you braking hard - still took over, and the look keys swung round
+        // them. The one followed keeps it only while no one is nearer the spot by half a metre.)
         if (r.chaseWeight > 0.5) {
             int atSpot = -1;
-            double spotNearest = 1.0 * g_unitsPerMetre;
+            double spotNearest = 1.5 * g_unitsPerMetre;
             for (size_t i = 0; i < g_skeletons.size(); ++i) {
                 if (!g_skeletons[i].rider)
                     continue;
@@ -2218,8 +2221,15 @@ void FindOwnRider(double dt)
                 }
             }
             const double pickOff = pick >= 0 ? Length(TransformPoint(g_frame.raw, centroids[pick]) - r.chaseSpot) : 1e9;
-            if (atSpot >= 0 && atSpot != pick && pickOff > 2.5 * g_unitsPerMetre)
+            if (atSpot >= 0 && atSpot != pick && pickOff > spotNearest + 0.5 * g_unitsPerMetre) {
+                static int told = 0;
+                if (told < 20) {
+                    ++told;
+                    Log("postfx: your rider in 3rd person: the one at the chase camera's spot (%.1f m off it), not the one "
+                        "followed by its way (%.1f m off it)", spotNearest / g_unitsPerMetre, pickOff / g_unitsPerMetre);
+                }
                 pick = atSpot;
+            }
         }
         if (pick < 0) {
             const Vec3 ahead = Normalize(EyeToWorld(g_frame.raw, Vec3{ 0, 0, -1 }));
@@ -8424,6 +8434,40 @@ bool g_tagsReport = false;
 // camera: the nearest rider in front of it (within 9 m); a trackside (TV) camera: the one it's aimed at -
 // nearest the middle of the view. Another one only once it has been for 0.6 s (a rider passing close by
 // the chase camera, or crossing the view, isn't taken).
+// The rider the game's camera follows (as PickWatched picks it, without its hysteresis): someone other than
+// you - a rider of the race read who isn't you, or anyone in a saved replay. For the 3rd person lock
+// (replay.h SetFollowingOther): riding, a moment of the replay camera's look never takes your camera.
+std::atomic<bool> g_followingOther{ false };
+void PickFollowed(const std::vector<std::array<float, 3>>& riders)
+{
+    const double u = g_unitsPerMetre;
+    int nearIndex = -1, aimedIndex = -1;
+    double nearest = 9.0 * u, straightest = 25.0;
+    for (size_t i = 0; i < riders.size(); ++i) {
+        const Vec3 eye = TransformPoint(g_frame.raw, Vec3{ riders[i][0], riders[i][1], riders[i][2] });
+        const double distance = Length(eye);
+        const double off = distance > 1e-6 ? std::acos(Clamp(-eye.z / distance, -1.0, 1.0)) * 180.0 / 3.14159265358979 : 0.0;
+        if (distance < nearest && (off < 50.0 || distance < 1.5 * u)) {
+            nearest = distance;
+            nearIndex = static_cast<int>(i);
+        }
+        if (distance < 200.0 * u && off < straightest) {
+            straightest = off;
+            aimedIndex = static_cast<int>(i);
+        }
+    }
+    const int pick = nearIndex >= 0 ? nearIndex : aimedIndex;
+    const int slot = pick >= 0 ? gamertags::SlotOf(pick) : -1;
+    const bool other = gamertags::WatchingSavedReplay() || (slot >= 0 && slot != gamertags::OwnSlot());
+    // (Let go only after half a second of not: your own bike passing right by the camera while you watch
+    // someone else isn't the camera following you.)
+    static double otherAt = -1e9;
+    const double now = Seconds();
+    if (other)
+        otherAt = now;
+    g_followingOther = other || now - otherAt < 0.5;
+}
+
 void PickWatched(const std::vector<std::array<float, 3>>& riders, double now)
 {
     static int current = -1, pending = -1;
@@ -8472,8 +8516,10 @@ void GamerTagsNow(int w, int h, bool stateSaved, GLint depthFunc = 0)
     TilledFrame();  // (here too: once a frame, shaders or not)
     // (The riders drawn are wanted with the tags off too, while the standings are: where a saved replay is,
     // replayfeed.h.)
-    const bool board = cfg.standings || cfg.lapTimer || cfg.replayCameras;  // (the replay cameras: who's watching)
+    // (The replay cameras: who's watching; the 3rd person lock: who the camera follows.)
+    const bool board = cfg.standings || cfg.lapTimer || cfg.replayCameras || cfg.replayThirdLock || cfg.racingFlags;
     if (!cfg.gamerTags && !board) {
+        g_followingOther = false;
         gamertags::Frame(0.0, false, nullptr, nullptr, 0, -1);
         return;
     }
@@ -8515,7 +8561,10 @@ void GamerTagsNow(int w, int h, bool stateSaved, GLint depthFunc = 0)
     // - which one the camera follows is "yours" to the standings and the lap timer - and none is yours to
     // the tags (the one followed gets its name).
     const bool watching = gamertags::Watching();
-    if (!cfg.gamerTags && !(watching && board)) {
+    // (With the tags off too while the standings, the lap timer or the replay cameras are on: which rider is
+    // yours - the standings' highlight - comes from it. Cheap here: the riders followed, the rest on its thread.)
+    if (!cfg.gamerTags && !board) {
+        g_followingOther = false;
         gamertags::Frame(0.0, false, nullptr, nullptr, 0, -1);
         standings::SetWatched(-1);
         return;
@@ -8523,8 +8572,12 @@ void GamerTagsNow(int w, int h, bool stateSaved, GLint depthFunc = 0)
     static double before = -1;
     const double dt = before >= 0 ? Clamp(now - before, 0.0, 0.1) : 0.0;
     before = now;
+    // (Yours told in a live race you're not in too - riding about while others race: your bike is named only if
+    // it follows a recorded rider's way exactly, as the one you spectate does. A saved replay: nobody's yours.)
     gamertags::Frame(now, true, reinterpret_cast<const float(*)[3]>(riders.data()), skins.data(), static_cast<int>(riders.size()),
-                     watching ? -1 : own);
+                     gamertags::WatchingSavedReplay() ? -1 : own);
+    if (cfg.replayThirdLock)
+        PickFollowed(riders);
     if (watching)
         PickWatched(riders, now);
     else
@@ -9662,6 +9715,8 @@ void NoteRiderPartCast(bool piece)
 }
 
 void RequestTagsReport() { g_tagsReport = true; }
+
+bool FollowingOtherRider() { return g_followingOther.load(); }
 
 bool ThirdPersonCamera()
 {

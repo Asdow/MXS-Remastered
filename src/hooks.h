@@ -99,4 +99,10 @@ const char* GameOverlayStatusText();
 // the given number of seconds.
 void StartTrace(double seconds);
 
+// Racing flags (Config::racingFlags): the flags a flagger is waving (lately), as bits - kFlagYellow,
+// kFlagWhite, kFlagCheckered. From the tracks' 3D flaggers (their scripts pose a flag waving, idle, crossed
+// or on the ground; each flag's colour is its texture's).
+constexpr unsigned kFlagYellow = 1, kFlagWhite = 2, kFlagCheckered = 4;
+unsigned RacingFlagsWaving();
+
 }  // namespace mxcam

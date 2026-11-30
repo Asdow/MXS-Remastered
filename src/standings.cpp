@@ -270,6 +270,14 @@ void LapTimes(const Data& d, double& lap, double& firstLap)
     firstLap = quickest > 0 ? quickest : (d.lapLength > 0 ? lap * d.firstLength / d.lapLength : lap);
 }
 
+// You in the race: as the gamer tags' matcher has it (your drawn rider - SetOwn), else the recording's word.
+std::atomic<int> g_ownOverride{ -1 };
+int OwnOf(const int recorded)
+{
+    const int voted = g_ownOverride.load();
+    return voted >= 0 ? voted : recorded;
+}
+
 void MakeBoard(Data& d)
 {
     const size_t f = d.first.size(), l = d.lap.size();
@@ -366,7 +374,7 @@ void MakeBoard(Data& d)
             Row row;
             row.number = static_cast<size_t>(slot) < d.numbers.size() ? d.numbers[static_cast<size_t>(slot)] : std::string();
             row.name = static_cast<size_t>(slot) < d.names.size() ? d.names[static_cast<size_t>(slot)] : std::string();
-            row.you = slot == (Watched() >= 0 ? Watched() : d.own);
+            row.you = slot == (Watched() >= 0 ? Watched() : OwnOf(d.own));
             row.slot = slot;
             row.maker = static_cast<size_t>(slot) < d.makers.size() ? d.makers[static_cast<size_t>(slot)] : 0;
             // The gap at its last checkpoint: when the leader passed it (in the leader's own count; else,
@@ -736,6 +744,7 @@ std::atomic<int> g_watched{ -1 };
 }  // namespace
 
 void SetWatched(int slot) { g_watched = slot; }
+void SetOwn(int slot) { g_ownOverride = slot; }
 int  Watched() { return g_watched.load(); }
 
 bool LapOf(int slot, RiderLap& out)
@@ -811,7 +820,7 @@ bool OwnPlace(int& place, int& of)
     static int heldPlace = 0, heldOf = 0;  // (busy counting: the last one)
     if (hold.owns_lock()) {
         heldPlace = heldOf = 0;
-        const int who = Watched() >= 0 ? Watched() : d.own;
+        const int who = Watched() >= 0 ? Watched() : OwnOf(d.own);
         if (d.haveBoard && who >= 0 && static_cast<size_t>(who) < d.places.size()) {
             heldPlace = d.places[static_cast<size_t>(who)];
             for (int p : d.places)

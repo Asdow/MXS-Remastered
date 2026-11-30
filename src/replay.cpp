@@ -170,6 +170,7 @@ struct FirstWatch {
 };
 FirstWatch   g_first;
 bool         g_watching = false;  // a saved replay or a race you're not in (SetWatching)
+bool         g_followingOther = false;  // the game's camera follows a rider other than you (SetFollowingOther)
 Detection    g_lookDetect;  // the same, for LooksLikeReplay() (the first person mod off)
 ReplayCamera g_camera;
 Chase        g_chase;
@@ -190,7 +191,8 @@ int Chosen()
     const Config& cfg = GetConfig();
     if (g_first.active)
         return cfg.replayCameras ? kHelmetCamera : 0;
-    return cfg.replayThirdLock ? 1 : 0;
+    // (The 3rd person lock only on someone else: spectating in a race too, never on your own riding.)
+    return cfg.replayThirdLock && g_followingOther ? 1 : 0;
 }
 // Riders' heads looked for, to tell the game's first person view while watching (and to film from):
 // with a GoPro mount chosen.
@@ -616,7 +618,10 @@ Mode Update(const double view[16], double contentTime, double correction[16], do
         Stop(over);
     g_camera = { QuatFromBasis(right, up, back), pos, right, up, back };
 
-    if (!d.active && d.signatureTime >= kEnterSeconds) {
+    // (The replay cameras alone - the first person mod off - only while watching: a saved replay or a race
+    // you're not in. Riding, the game's own 3rd person camera can hold the replay camera's angle a moment,
+    // and the 3rd person lock took over while the user rode.)
+    if (!d.active && d.signatureTime >= kEnterSeconds && (g_watching || g_followingOther || GetConfig().enabled)) {
         if (g_first.active)
             StopFirst("the game's 3rd person replay camera");
         d.active = true;
@@ -748,6 +753,7 @@ void EndFrame(double contentTime, bool captured)
 Mode Current() { return g_mode; }
 
 void SetWatching(bool watching) { g_watching = watching; }
+void SetFollowingOther(bool other) { g_followingOther = other; }
 
 bool FilmingWatchedRider() { return g_first.active && g_mode == Mode::Helmet; }
 
