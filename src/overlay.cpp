@@ -324,10 +324,12 @@ struct AtlasImage {
     float w = 0, h = 0, u0 = 0, v0 = 0, u1 = 0, v1 = 0;
 };
 AtlasImage g_logo;
-constexpr float kLogoHeight = 32.0f;
-// The logo's "Remastered" as a white silhouette (the logo's alpha, nothing left of where it starts),
-// right under the logo in the atlas: what the light sweeping across it lights (LogoSweep).
+constexpr float kLogoHeight = 64.0f;  // (the flag and "MXS" over "Remastered": taller than the menu's top row, centred on it)
+// The logo's "Remastered" as a white silhouette (the logo's alpha where it's light grey, under the red),
+// beside the logo in the atlas: what the light sweeping across it lights (LogoSweep). Its rows in the
+// logo: g_logoShineY0..Y1 (pixels from the logo's top).
 AtlasImage g_logoShine;
+float g_logoShineY0 = 0, g_logoShineY1 = 0;
 // The flag and "MXS" (the logo's red), as two masks under those, drawn tinted (DrawLogo): all of it in the
 // second colour, then the main colour over it as strong as the red was bright - the red's own gradient
 // (bright at the top, dark at the bottom) between the menu's two colours. Left out of g_logo itself.
@@ -807,40 +809,48 @@ bool BuildAtlas(GLuint texture, float scale)
             g_logo.v0 = static_cast<float>(logoTop) / kAtlasSize;
             g_logo.u1 = static_cast<float>(1 + w) / kAtlasSize;
             g_logo.v1 = static_cast<float>(logoTop + h) / kAtlasSize;
-            // "Remastered" starts right of the last red (the flag and "MXS" are red, it's silver).
+            // "Remastered" is under the last red (the flag and "MXS" are red, it's light grey; the dark
+            // shadow under "MXS" is neither). Its silhouette goes right of the logo, in the same rows.
             g_logoShine = AtlasImage{};
-            const int shineTop = logoTop + h + 2;
-            if (shineTop + h + 2 <= kAtlasSize) {
+            const int shineX = 1 + w + 2;
+            if (shineX + w + 2 <= kAtlasSize) {
                 int lastRed = -1;
-                for (int x = 0; x < w; ++x)
-                    for (int y = 0; y < h; ++y) {
-                        const uint8_t* t = &rgba[(static_cast<size_t>(logoTop + y) * kAtlasSize + 1 + x) * 4];
-                        if (t[3] > 96 && t[0] > 110 && t[0] > t[1] + 60)
-                            lastRed = x;
-                    }
-                const int from = lastRed + 1;
                 for (int y = 0; y < h; ++y)
                     for (int x = 0; x < w; ++x) {
                         const uint8_t* t = &rgba[(static_cast<size_t>(logoTop + y) * kAtlasSize + 1 + x) * 4];
-                        uint8_t* o = &rgba[(static_cast<size_t>(shineTop + y) * kAtlasSize + 1 + x) * 4];
-                        o[0] = o[1] = o[2] = 255;
-                        o[3] = x >= from ? t[3] : 0;
+                        if (t[3] > 96 && t[0] > 110 && t[0] > t[1] + 60)
+                            lastRed = y;
                     }
-                g_logoShine.valid = lastRed >= 0 && from < w;
+                int y0 = h, y1 = -1;
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < w; ++x) {
+                        const uint8_t* t = &rgba[(static_cast<size_t>(logoTop + y) * kAtlasSize + 1 + x) * 4];
+                        uint8_t* o = &rgba[(static_cast<size_t>(logoTop + y) * kAtlasSize + shineX + x) * 4];
+                        const bool grey = y > lastRed && std::min(t[0], std::min(t[1], t[2])) > 140;
+                        o[0] = o[1] = o[2] = 255;
+                        o[3] = grey ? t[3] : 0;
+                        if (grey && t[3] > 24) {
+                            y0 = std::min(y0, y);
+                            y1 = std::max(y1, y);
+                        }
+                    }
+                g_logoShine.valid = lastRed >= 0 && y1 > y0;
+                g_logoShineY0 = static_cast<float>(std::max(0, y0 - 1));
+                g_logoShineY1 = static_cast<float>(std::min(h, y1 + 2));
                 g_logoShine.w = static_cast<float>(w);
                 g_logoShine.h = static_cast<float>(h);
-                g_logoShine.u0 = 1.0f / kAtlasSize;
-                g_logoShine.v0 = static_cast<float>(shineTop) / kAtlasSize;
-                g_logoShine.u1 = static_cast<float>(1 + w) / kAtlasSize;
-                g_logoShine.v1 = static_cast<float>(shineTop + h) / kAtlasSize;
+                g_logoShine.u0 = static_cast<float>(shineX) / kAtlasSize;
+                g_logoShine.v0 = static_cast<float>(logoTop) / kAtlasSize;
+                g_logoShine.u1 = static_cast<float>(shineX + w) / kAtlasSize;
+                g_logoShine.v1 = static_cast<float>(logoTop + h) / kAtlasSize;
             }
-            // The flag and "MXS" as masks (g_logoRedAll, g_logoRedLit), under the shine's silhouette.
+            // The flag and "MXS" as masks (g_logoRedAll, g_logoRedLit), under the logo and its shine.
             // The reset icon, at the right edge in the logo's rows (nothing else there).
             g_resetIcon = AtlasImage{};
             {
                 const int n = static_cast<int>(std::lround(kResetIconSize * scale));
                 const int ix = kAtlasSize - n - 1;
-                if (n >= 8 && n <= h && ix > w + 4) {
+                if (n >= 8 && n <= h && ix > shineX + w + 4) {
                     DrawResetIcon(rgba, ix, logoTop, n);
                     g_resetIcon.valid = true;
                     g_resetIcon.w = g_resetIcon.h = static_cast<float>(n);
@@ -851,13 +861,14 @@ bool BuildAtlas(GLuint texture, float scale)
                 }
             }
             g_logoRedAll = g_logoRedLit = AtlasImage{};
-            const int allTop = shineTop + h + 2, litTop = allTop + h + 2;
-            if (litTop + h + 2 <= kAtlasSize) {
+            // (Side by side, in the rows under the logo.)
+            const int maskTop = logoTop + h + 2, allX = 1, litX = 1 + w + 2;
+            if (maskTop + h + 2 <= kAtlasSize && litX + w + 2 <= kAtlasSize) {
                 for (int y = 0; y < h; ++y)
                     for (int x = 0; x < w; ++x) {
                         uint8_t* p = &rgba[(static_cast<size_t>(logoTop + y) * kAtlasSize + 1 + x) * 4];
-                        uint8_t* all = &rgba[(static_cast<size_t>(allTop + y) * kAtlasSize + 1 + x) * 4];
-                        uint8_t* lit = &rgba[(static_cast<size_t>(litTop + y) * kAtlasSize + 1 + x) * 4];
+                        uint8_t* all = &rgba[(static_cast<size_t>(maskTop + y) * kAtlasSize + allX + x) * 4];
+                        uint8_t* lit = &rgba[(static_cast<size_t>(maskTop + y) * kAtlasSize + litX + x) * 4];
                         all[0] = all[1] = all[2] = lit[0] = lit[1] = lit[2] = 255;
                         all[3] = lit[3] = 0;
                         const int white = std::min(p[1], p[2]), red = p[0] - white;
@@ -868,14 +879,14 @@ bool BuildAtlas(GLuint texture, float scale)
                         p[3] = 0;  // (not in the logo itself)
                     }
                 for (AtlasImage* m : { &g_logoRedAll, &g_logoRedLit }) {
-                    const int top = m == &g_logoRedAll ? allTop : litTop;
+                    const int left = m == &g_logoRedAll ? allX : litX;
                     m->valid = true;
                     m->w = static_cast<float>(w);
                     m->h = static_cast<float>(h);
-                    m->u0 = 1.0f / kAtlasSize;
-                    m->v0 = static_cast<float>(top) / kAtlasSize;
-                    m->u1 = static_cast<float>(1 + w) / kAtlasSize;
-                    m->v1 = static_cast<float>(top + h) / kAtlasSize;
+                    m->u0 = static_cast<float>(left) / kAtlasSize;
+                    m->v0 = static_cast<float>(maskTop) / kAtlasSize;
+                    m->u1 = static_cast<float>(left + w) / kAtlasSize;
+                    m->v1 = static_cast<float>(maskTop + h) / kAtlasSize;
                 }
             }
         }
@@ -967,7 +978,7 @@ bool BuildAtlas(GLuint texture, float scale)
     g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, alignment);
     g_atlasScale = scale;
     Log("overlay: font atlas built at scale %.2f (%d of %d rows used%s)", scale,
-        g_logo.valid ? logoTop + static_cast<int>(g_logo.h) * (g_logoShine.valid ? 2 : 1) + (g_logoShine.valid ? 2 : 0) : logoTop,
+        static_cast<int>(std::lround((g_logoRedLit.valid ? g_logoRedLit.v1 : g_logo.valid ? g_logo.v1 : static_cast<float>(logoTop) / kAtlasSize) * kAtlasSize)),
         kAtlasSize, g_logo.valid ? ", logo included" : ", no logo");
     return true;
 }
@@ -1305,10 +1316,12 @@ void LogoSweep(float x, float y, double sinceOpen)
     double p = testAt >= 0 ? testAt : t / kSweepLasts;
     p = p * p * (3.0 - 2.0 * p);  // eased in and out
     const float w = m.w, h = m.h;
-    const float slant = h * 0.55f;  // the band leans forward: its top ahead of its bottom
-    const float half = h * 0.85f;   // half its width, the soft edges included
-    // From wholly left of "Remastered" to wholly right of the logo.
-    const float from = x + w * 0.35f - half - slant, to = x + w + half;
+    // Only over the rows of "Remastered" (under "MXS"): the band sized to them.
+    const float top = y + g_logoShineY0, bottom = y + g_logoShineY1, rows = bottom - top;
+    const float slant = rows * 0.75f;  // the band leans forward: its top ahead of its bottom
+    const float half = rows * 1.15f;   // half its width, the soft edges included
+    // From wholly left of "Remastered" to wholly right of it.
+    const float from = x - half - slant, to = x + w + half;
     const float centre = from + static_cast<float>(p) * (to - from);
     // (Each corner's texel is where it is on the logo: the silhouette lines up with the logo's.)
     const auto Corner = [&](float sx, float sy, float alpha) {
@@ -1316,8 +1329,8 @@ void LogoSweep(float x, float y, double sinceOpen)
         return Vertex{ sx, sy, u, v, White(alpha) };
     };
     const auto Piece = [&](float left, float right, float alphaLeft, float alphaRight) {
-        const Vertex bl = Corner(left, y + h, alphaLeft), br = Corner(right, y + h, alphaRight);
-        const Vertex tr = Corner(right + slant, y, alphaRight), tl = Corner(left + slant, y, alphaLeft);
+        const Vertex bl = Corner(left, bottom, alphaLeft), br = Corner(right, bottom, alphaRight);
+        const Vertex tr = Corner(right + slant, top, alphaRight), tl = Corner(left + slant, top, alphaLeft);
         g_batch.insert(g_batch.end(), { tl, tr, br, tl, br, bl });
     };
     const size_t begin = g_batch.size();
@@ -1325,7 +1338,7 @@ void LogoSweep(float x, float y, double sinceOpen)
     Piece(centre - half, centre - core, 0.0f, peak);
     Piece(centre - core, centre + core, peak, peak);
     Piece(centre + core, centre + half, peak, 0.0f);
-    g_clips.push_back({ begin, g_batch.size(), x, y, w, h });  // (nothing past the logo's edges)
+    g_clips.push_back({ begin, g_batch.size(), x, top, w, rows });  // (nothing past the logo's edges)
 }
 
 void Segment(float x0, float y0, float x1, float y1, float w, uint32_t color);  // (with the dab indicator, below)
