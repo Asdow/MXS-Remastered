@@ -58,6 +58,8 @@ void SnapshotSeeThrough();
 // The see-through draws after it, held back and drawn again depth only (their own distance, for the
 // haze and fog): wanted this frame; and around the drawing again (false: not now).
 bool WantsSeeThroughDepth();
+// The see-through draws are drawn again for their own depth at all (whether or not any was this frame).
+bool OwnDepthUsed();
 bool BeginSeeThroughDepth();
 void EndSeeThroughDepth();
 

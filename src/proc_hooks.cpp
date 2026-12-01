@@ -3876,8 +3876,10 @@ unsigned RacingFlagsWaving()
     }
     const bool fromRace[3] = { riderDown, lastLap, finished };
     // (The race counted: its white and checkered alone - a flagger's idle sway once read as its white waved,
-    // before the last lap. The yellow only ever from a rider down ahead of you - never a flagger's: the user.)
-    const bool raceKnown = haveBoard && board.clock > 0;
+    // before the last lap; and before its gate's known to have dropped too - St. Louis's start flagger waved
+    // its white with the race counted but its start not yet seen. The yellow only ever from a rider down
+    // ahead of you - never a flagger's: the user.)
+    const bool raceKnown = haveBoard;
     for (int c = 0; c < 3; ++c) {
         bool waving = fromRace[c];  // (and any flag of this colour seen waving in the last 1.5 s)
         for (const WavedFlag& f : g_wavedFlags) {

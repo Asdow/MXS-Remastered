@@ -188,6 +188,7 @@ uniform sampler2D u_seeDepth;
 uniform float u_seeShotOn;
 uniform sampler2D u_ownDepth;   // the see-through draws' own depth, drawn again into ours (SeeThroughDepth)
 uniform float u_ownDepthOn;
+uniform float u_ownDepthUsed;   // see-through draws are drawn again for their own depth (on whether or not any was this frame)
 uniform vec2  u_halfTexel;
 uniform float u_depthOk;        // depth and projection known: depth-based effects possible
 uniform float u_lightOn;
@@ -1473,6 +1474,13 @@ void main()
     // a stadium's floor lost its shadows, AO and detail everywhere but right around you.)
     bool overGround = false;
     float seeShare = 0.0;  // how much of it is what's seen through (1: all; less: faint haze, smoke - the ground's look under it)
+    // Haze over the ground (drawn without depth, none of its own: a supercross stadium's dust): the effects are
+    // worked out on the ground as it was under it (the snapshot's colour), and the change they make to it is
+    // given to the colour with the haze (hazeRatio: drawn over that, linear). Worked out on the colour with the
+    // haze, the effects that go by the colour - the ground's brightness most, dark ground brightened most -
+    // took the darker hazed ground for darker ground: every sheet of dust stood out from the ground beside it.
+    bool overHaze = false;
+    vec3 hazeDrawn = vec3(0.0);
     if (!sky && !overSky && u_seeShotOn > 0.5 && abs(d - textureLod(u_seeDepth, v_uv, 0.0).r) < 1e-7) {
         vec3 drawn = texture(u_color, v_uv).rgb, shot = textureLod(u_seeShot, v_uv, 0.0).rgb;
         // (By more than a nudge: a stadium lays a faint overlay over its whole floor and stands, drawn
@@ -1495,9 +1503,23 @@ void main()
                 if (zBehind - zOwn < max(0.15 * u_metre, 0.01 * zBehind))
                     overGround = false;
             }
+        } else if (overGround && u_ownDepthUsed > 0.5) {
+            // (None drawn again this frame - nothing see-through near enough, all of it haze: nothing known to
+            // stand in front anywhere, the ground's own look everywhere, as where none was drawn above. Taken
+            // for "seen through" instead, a supercross stadium's faint dust - hundreds of soft sheets, a few
+            // steps of colour each, past 8.5 where they overlap - left patches of ground with no detail, shadows
+            // or AO, in the frames with no tree or person near you.)
+            overGround = false;
         }
         if (!overGround)
             seeShare = 0.0;
+        // (Nothing of its own drawn there - none standing in front, nor a decal lying on the ground: haze.)
+        bool ownThere = u_ownDepthOn > 0.5 && textureLod(u_ownDepth, v_uv, 0.0).r < 1.0;
+        if (!overGround && !ownThere && u_ownDepthUsed > 0.5 && any(greaterThan(abs(drawn - shot), vec3(0.5 / 255.0)))) {
+            overHaze = true;
+            hazeDrawn = c;
+            c = pow(max(shot, vec3(0.0)), vec3(2.2));
+        }
     }
 
 )GLSL" R"GLSL(
@@ -1787,6 +1809,11 @@ void main()
             float clear = u_depthOk > 0.5 ? exp(-z / (150.0 * u_metre) * u_weatherHaze) : 1.0;
             c += albedo * u_flashColour * (1.5 * u_flash * lit * clear);
         }
+        // (The haze over it given the ground's change: see overHaze.)
+        if (overHaze) {
+            vec3 under = pow(max(textureLod(u_seeShot, v_uv, 0.0).rgb, vec3(0.0)), vec3(2.2));
+            c *= clamp((hazeDrawn + 0.004) / (under + 0.004), vec3(0.0), vec3(8.0));
+        }
         // (Faint haze or smoke over the ground: the ground's look under it, its share seen through.)
         if (seeShare > 0.0)
             c = mix(c, seenThrough, seeShare);
@@ -1967,12 +1994,12 @@ void main()
     // Seen? The scene at the lamp and a core's width round it, against the lamp's own distance.
     vec4 clip = u_proj * vec4(centre, 1.0);
     vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
-    vec2 step = vec2(abs(u_proj[0][0]), abs(u_proj[1][1])) * (0.5 * core / z);  // (the core's radius, in the picture)
+    vec2 tapSpan = vec2(abs(u_proj[0][0]), abs(u_proj[1][1])) * (0.5 * core / z);  // (the core's radius, in the picture)
     float grace = max(3.0 * u_metre, 0.04 * z);
     float seen = 0.0;
     vec2 taps[5] = vec2[5](vec2(0.0), vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
     for (int k = 0; k < 5; ++k)
-        seen += clamp((SceneZ(uv + taps[k] * step) - (z - grace)) / grace + 1.0, 0.0, 1.0);
+        seen += clamp((SceneZ(uv + taps[k] * tapSpan) - (z - grace)) / grace + 1.0, 0.0, 1.0);
     seen /= 5.0;
     v_colour = u_glowColor[lamp].rgb * seen * smoothstep(2.0 * u_metre, 6.0 * u_metre, z);
     v_core = core / radius;

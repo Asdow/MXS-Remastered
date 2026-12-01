@@ -215,6 +215,7 @@ struct GLApi {
     void   (APIENTRY* DeleteSync)(void*);
     void   (APIENTRY* GetBufferSubData)(GLenum, ptrdiff_t, ptrdiff_t, void*);
     void   (APIENTRY* DeleteBuffers)(GLsizei, const GLuint*);
+    void   (APIENTRY* AlphaFunc)(GLenum, GLfloat);  // (optional: the see-through depth's alpha test)
 };
 
 GLApi g_gl{};
@@ -318,6 +319,7 @@ bool LoadGL()
     g_gl.DeleteSync = reinterpret_cast<decltype(g_gl.DeleteSync)>(GetRealGLFunction("glDeleteSync"));
     g_gl.GetBufferSubData = reinterpret_cast<decltype(g_gl.GetBufferSubData)>(GetRealGLFunction("glGetBufferSubData"));
     g_gl.DeleteBuffers = reinterpret_cast<decltype(g_gl.DeleteBuffers)>(GetRealGLFunction("glDeleteBuffers"));
+    g_gl.AlphaFunc = reinterpret_cast<decltype(g_gl.AlphaFunc)>(GetRealGLFunction("glAlphaFunc"));
     g_glState = ok ? 1 : -1;
     if (!ok)
         Log("postfx: OpenGL 3.0 (framebuffer objects) is needed for the shaders; they stay off");
@@ -7290,6 +7292,41 @@ void DrawBolt(const double V[16], double now, int h)
 GLint g_gameViewport[4] = {};
 bool  g_aoDumpWanted = false;
 
+// F11: a picture as read back (RGBA, bottom row first) into a .bmp, full size (MXS_REMASTERED_game.bmp, _mod.bmp).
+void WritePictureBmp(const wchar_t* name, const std::vector<unsigned char>& rgba, int w, int h)
+{
+    if (w <= 0 || h <= 0 || rgba.size() < static_cast<size_t>(w) * h * 4)
+        return;
+    const int stride = (w * 3 + 3) & ~3;
+    std::vector<unsigned char> img(static_cast<size_t>(stride) * h, 0);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const unsigned char* s = &rgba[(static_cast<size_t>(y) * w + x) * 4];
+            unsigned char* d = &img[static_cast<size_t>(y) * stride + x * 3];
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+        }
+    wchar_t path[1024];
+    swprintf_s(path, L"%s%s", LogDirectory(), name);
+    if (FILE* out = _wfsopen(path, L"wb", _SH_DENYWR)) {
+        unsigned char header[54] = { 'B', 'M' };
+        const auto Put = [&](int at, uint32_t v) { for (int k = 0; k < 4; ++k) header[at + k] = static_cast<unsigned char>(v >> (8 * k)); };
+        Put(2, static_cast<uint32_t>(54 + img.size()));
+        Put(10, 54);
+        Put(14, 40);
+        Put(18, static_cast<uint32_t>(w));
+        Put(22, static_cast<uint32_t>(h));
+        header[26] = 1;
+        header[28] = 24;
+        Put(34, static_cast<uint32_t>(img.size()));
+        fwrite(header, 1, 54, out);
+        fwrite(img.data(), 1, img.size(), out);
+        fclose(out);
+    }
+}
+bool g_finalDumpWanted = false;  // F11: the frame as the mod leaves it, read back after its last pass
+
 void DumpAo(int w, int h, bool lightOn)
 {
     GLint readFbo = 0, packBuffer = 0;
@@ -7344,6 +7381,10 @@ void DumpAo(int w, int h, bool lightOn)
             g_gl.ReadPixels(0, 0, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, dOwn.data());
         }
         g_gl.GetError();
+        // The frame as the game drew it, before any of the mod's effects (and, after the last pass, as the
+        // mod leaves it: MXS_REMASTERED_mod.bmp) - to compare the two where something looks off.
+        WritePictureBmp(L"MXS_REMASTERED_game.bmp", nowRgba, w, h);
+        g_finalDumpWanted = true;
         const double p10 = g_m.proj[10], p14 = g_m.proj[14];
         const auto Z = [&](GLuint raw) {  // eye distance (game units) from a 24-bit depth in the top bits
             const double d = std::fmin(static_cast<double>(raw >> 8) / 16777215.0, 0.99999);
@@ -7371,7 +7412,7 @@ void DumpAo(int w, int h, bool lightOn)
                     ++counts[0];
                     continue;
                 }
-                bool front = true;
+                bool front = !OwnDepthUsed();  // (nothing drawn for its own depth this frame: none in front)
                 if (g_frame.ownDepth) {
                     if ((dOwn[i] >> 8) >= 16777215u) {
                         front = false;
@@ -7638,6 +7679,7 @@ void Render(int w, int h)
         g_gl.Uniform1f(p["u_seeShotOn"], g_frame.seeShot ? 1.0f : 0.0f);
         Bind(p, "u_ownDepth", 12, g_res.ownDepth);
         g_gl.Uniform1f(p["u_ownDepthOn"], g_frame.seeShot && g_frame.ownDepth ? 1.0f : 0.0f);
+        g_gl.Uniform1f(p["u_ownDepthUsed"], g_frame.seeShot && OwnDepthUsed() ? 1.0f : 0.0f);
         // Always on its own unit: a shadow sampler may not share one with an ordinary sampler.
         Bind(p, "u_shadowMap", 5, g_res.shadowMap);
         g_gl.Uniform1f(p["u_groundBright"], static_cast<float>(cfg.groundBrightness));
@@ -8127,6 +8169,23 @@ void Render(int w, int h)
         g_gl.Uniform1f(p["u_subpix"], 0.75f);
         g_gl.Uniform1f(p["u_sharpen"], static_cast<float>(cfg.sharpen));
         Draw(nullptr, w, h);
+    }
+    if (g_finalDumpWanted) {  // (F11: as the mod leaves it, beside MXS_REMASTERED_game.bmp)
+        g_finalDumpWanted = false;
+        GLint readFbo = 0, packBuffer = 0;
+        g_gl.GetIntegerv(kReadFramebufferBinding, &readFbo);
+        g_gl.GetIntegerv(kPixelPackBufferBinding, &packBuffer);
+        g_gl.BindFramebuffer(kReadFramebuffer, 0);
+        g_gl.BindBuffer(kPixelPackBuffer, 0);
+        g_gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
+        std::vector<unsigned char> rgba(static_cast<size_t>(w) * h * 4);
+        g_gl.ReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        g_gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
+        g_gl.BindFramebuffer(kReadFramebuffer, static_cast<GLuint>(readFbo));
+        g_gl.BindBuffer(kPixelPackBuffer, static_cast<GLuint>(packBuffer));
+        g_gl.GetError();
+        WritePictureBmp(L"MXS_REMASTERED_mod.bmp", rgba, w, h);
+        Log("postfx: F11 wrote MXS_REMASTERED_game.bmp (the frame as the game drew it) and MXS_REMASTERED_mod.bmp (with the effects)");
     }
 }
 
@@ -9044,7 +9103,12 @@ struct OwnSaved {
     ShadowSaved shadow;
     GLboolean   colorMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
     bool        cull = false, polygonOffset = false;
+    bool        alphaTested = false;            // (our alpha test set: the game's put back after)
+    bool        alphaTest = false;
+    GLint       alphaFunc = GL_ALWAYS;
+    GLfloat     alphaRef = 0.0f;
 };
+int g_ownAlphaTest = 0;  // the see-through depth's alpha test: 0 not tried yet, 1 works, -1 not in this context
 OwnSaved g_ownSaved;
 
 }  // namespace
@@ -9586,6 +9650,15 @@ void SnapshotSeeThrough()
 // So the draws after the first see-through one are held back as drawn (proc_hooks: their program,
 // matrices and uniforms) and drawn again, depth only, into a depth of ours before the effects: one
 // switch of framebuffer for them all, as the shadow map's held-back casters are.
+// The see-through draws are drawn again for their own depth (SeeThroughDepth) - whether or not any was this
+// frame: where none was, nothing is known to stand in front.
+bool OwnDepthUsed()
+{
+    const Config& cfg = GetConfig();
+    static const bool off = GetEnvironmentVariableA("MXCAM_TEST_NO_OWNDEPTH", nullptr, 0) > 0;
+    return !off && cfg.seeThroughDepth != 0 && cfg.shaders && !g_res.failed && g_res.ownOk;
+}
+
 bool WantsSeeThroughDepth()
 {
     const Config& cfg = GetConfig();
@@ -9629,6 +9702,29 @@ bool BeginSeeThroughDepth()
     g_gl.Disable(GL_STENCIL_TEST);
     g_gl.Disable(GL_CULL_FACE);  // (both faces: leaves are two-sided)
     g_gl.Disable(GL_POLYGON_OFFSET_FILL);
+    // Only what's solid in each picture: its clear texels left out (an alpha test on what the game's own
+    // shader gives). A tree's shader throws its clear texels away itself, but a picture drawn blended - a
+    // supercross track's cut-out people, its cameramen - draws its whole rectangle, and its own depth
+    // stood there all over it: with the stadium's haze shifting the colour there a little, every one of
+    // them stood in a box of ground with no dirt detail, shadows or AO (and no stadium light).
+    // (The context's own alpha test: a compatibility context's. Where there's none, as it always was.)
+    s.alphaTested = false;
+    if (g_gl.AlphaFunc && g_ownAlphaTest >= 0) {
+        DrainErrors();
+        s.alphaTest = g_gl.IsEnabled(GL_ALPHA_TEST) != GL_FALSE;
+        g_gl.GetIntegerv(GL_ALPHA_TEST_FUNC, &s.alphaFunc);
+        g_gl.GetFloatv(GL_ALPHA_TEST_REF, &s.alphaRef);
+        g_gl.Enable(GL_ALPHA_TEST);
+        g_gl.AlphaFunc(GL_GREATER, 0.25f);
+        if (g_ownAlphaTest == 0) {
+            const bool works = g_gl.GetError() == GL_NO_ERROR;
+            g_ownAlphaTest = works ? 1 : -1;
+            Log("postfx: the see-through draws' own depth %s", works ? "leaves out their clear texels (alpha test)"
+                                                                     : "can't leave out their clear texels (no alpha test in this context)");
+        }
+        s.alphaTested = g_ownAlphaTest > 0;
+        DrainErrors();
+    }
     // (Cleared at the frame's first: streamed draws are drawn in several goes as the frame goes on,
     // each before the game writes their buffers again.)
     if (!g_frame.ownDepth) {
@@ -9659,6 +9755,10 @@ void EndSeeThroughDepth()
     SetCapability(GL_STENCIL_TEST, s.shadow.stencilTest);
     SetCapability(GL_CULL_FACE, s.cull);
     SetCapability(GL_POLYGON_OFFSET_FILL, s.polygonOffset);
+    if (s.alphaTested) {
+        g_gl.AlphaFunc(static_cast<GLenum>(s.alphaFunc), s.alphaRef);
+        SetCapability(GL_ALPHA_TEST, s.alphaTest);
+    }
 }
 
 void TerrainPassDone()

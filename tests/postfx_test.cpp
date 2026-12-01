@@ -366,6 +366,9 @@ int main(int argc, char** argv)
         settings = base.replace(base.find("TimeOfDay=-1"), 12, "TimeOfDay=0");
     else if (mode == "cutout")  // night, the stadium lights on: a cut-out person (clear round it, drawn with depth)
         settings = base.replace(base.find("TimeOfDay=-1"), 12, "TimeOfDay=0\nStadiumLights=1");
+    else if (mode == "picture")  // a cut-out person drawn blended (clear all round it) under a faint haze: no box round it
+        settings = base.replace(base.find("DirtDetail=0"), 12, "DirtDetail=1\nUltraGraphics=1")
+                       .replace(base.find("Shadows=0") + 4, 9, "Shadows=1\nShadowMap=1");
     else if (mode == "treeghost" || mode == "treestream" || mode == "treebatch" || mode == "hazesheet" || mode == "softhaze")  // a grey "trunk" drawn without depth on the dirt: no dirt, AO or shadow through it
         settings = base.replace(base.find("DirtDetail=0"), 12, "DirtDetail=1\nUltraGraphics=1")
                        .replace(base.find("Shadows=0") + 4, 9, "Shadows=1\nShadowMap=1");
@@ -707,6 +710,12 @@ int main(int argc, char** argv)
     const GLint bAmbient = bike ? gl.GetUniformLocation(bike, "u_ambient") : -1;
     const GLint bDiffuse = bike ? gl.GetUniformLocation(bike, "u_diffuse") : -1;
     const GLint bTex = bike ? gl.GetUniformLocation(bike, "u_tex") : -1;
+    // A picture drawn blended by its texture's alpha (picture: a supercross track's cut-out people).
+    const GLuint picture = Build(
+        "attribute vec3 a_pos;\nuniform mat4 u_modelview; uniform mat4 u_projection;\nvarying vec2 v_uv;\n"
+        "void main() { v_uv = vec2(a_pos.x + 0.5, a_pos.y); gl_Position = u_projection * u_modelview * vec4(a_pos, 1.0); }",
+        "uniform sampler2D u_tex; varying vec2 v_uv; void main() { gl_FragColor = texture2D(u_tex, v_uv); }",
+        "a_pos");
     const GLint oMv = gl.GetUniformLocation(object, "u_modelview");
     const GLint oProj = gl.GetUniformLocation(object, "u_projection");
     const GLint oLight = gl.GetUniformLocation(object, "u_light_position");
@@ -1715,6 +1724,66 @@ int main(int argc, char** argv)
             if (mode == "softhaze")
                 p_glBindTexture(GL_TEXTURE_2D, 0);
             p_glDepthMask(GL_TRUE);
+        }
+        if (mode == "picture") {
+            // A cut-out person 5 m ahead: a picture 1.2 m wide, 2 m tall, clear all round the person in its
+            // middle, drawn blended without depth (as the game draws them); then a faint haze over the whole
+            // view, soft all over (a stadium's). (MXCAM_TEST_NO_PERSON: the haze alone, to compare the ground
+            // inside the picture's clear border with.)
+            static GLuint person = 0, haze = 0;
+            if (!person) {
+                std::vector<unsigned char> texels(32 * 64 * 4, 0);
+                for (int y = 0; y < 64; ++y)
+                    for (int x = 0; x < 32; ++x) {
+                        unsigned char* t = &texels[(static_cast<size_t>(y) * 32 + x) * 4];
+                        const bool body = x >= 12 && x < 20 && y >= 4 && y < 56;
+                        t[0] = body ? 30 : 255;
+                        t[1] = body ? 40 : 255;
+                        t[2] = body ? 90 : 255;
+                        t[3] = body ? 255 : 0;
+                    }
+                p_glGenTextures(1, &person);
+                p_glBindTexture(GL_TEXTURE_2D, person);
+                p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 32, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+                p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                std::vector<unsigned char> soft(16 * 16 * 4);
+                for (size_t i = 0; i < soft.size(); i += 4) {
+                    soft[i] = soft[i + 1] = soft[i + 2] = 230;
+                    soft[i + 3] = 24;
+                }
+                p_glGenTextures(1, &haze);
+                p_glBindTexture(GL_TEXTURE_2D, haze);
+                p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, soft.data());
+                p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            }
+            gl.UseProgram(picture);
+            gl.UniformMatrix4fv(gl.GetUniformLocation(picture, "u_projection"), 1, GL_FALSE, projection);
+            gl.Uniform1i(gl.GetUniformLocation(picture, "u_tex"), 0);
+            gl.BindVertexArray(arrays[1]);
+            p_glDepthMask(GL_FALSE);
+            p_glEnable(GL_BLEND);
+            p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            float at[16];
+            if (!getenv("MXCAM_TEST_NO_PERSON")) {
+                const float card[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1.2f, 0.0f, -5.0f, 1 };  // (unscaled: a scaled one is the HUD)
+                Mul(view, card, at);
+                gl.UniformMatrix4fv(gl.GetUniformLocation(picture, "u_modelview"), 1, GL_FALSE, at);
+                p_glBindTexture(GL_TEXTURE_2D, person);
+                p_glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, nullptr);
+            }
+            p_glBindTexture(GL_TEXTURE_2D, haze);
+            for (int k = 0; k < 9; ++k) {  // (a row of soft blocks across behind it: the haze)
+                const float sheet[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -1.2f + 0.6f * k, 0.3f, -6.6f, 1 };
+                Mul(view, sheet, at);
+                gl.UniformMatrix4fv(gl.GetUniformLocation(picture, "u_modelview"), 1, GL_FALSE, at);
+                p_glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, nullptr);
+            }
+            p_glBindTexture(GL_TEXTURE_2D, 0);
+            p_glDisable(GL_BLEND);
+            p_glDepthMask(GL_TRUE);
+            gl.UseProgram(object);
         }
         if (mode == "cutout") {
             // A grey block drawn without depth first (it takes the see-through snapshot, as the game's first
