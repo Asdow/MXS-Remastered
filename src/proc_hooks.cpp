@@ -1793,10 +1793,15 @@ void Orthonormalize(double m[16])
 }
 
 // The watched rider's left-out pieces and its helmet, drawn right before its first piece this frame.
+void NoDirtOnRedraw();  // (with the rider dirt, below)
+
 void DrawWatchedRest(SkinnedProgram& skin, int current)
 {
     if (!real_glBindVertexArray || !real_glUniform1i)
         return;
+    // (No dirt on what's drawn here: the shader's dirt was left as the game's last draw had it - your own
+    // rider's body, its helmet - and the watched rider's helmet came out caked solid, as a body's patch.)
+    NoDirtOnRedraw();
     // (The draw calls as the driver has them: loaded by the terrain's and the shadows' code, maybe not yet.)
     if (!real_glDrawElements)
         real_glDrawElements = reinterpret_cast<PFN_DrawElements>(GetRealGLFunction("glDrawElements"));
@@ -6908,6 +6913,32 @@ struct BodyProgram {
 };
 std::unordered_map<GLuint, BodyProgram> g_bodyPrograms;
 
+// The bike and rider dirt off for the current program, for draws of the mod's own (the watched rider's
+// pieces and helmet, drawn again in first person): as it holds, kept in step, so the game's next draw has
+// its own sent again.
+void NoDirtOnRedraw()
+{
+    if (!real_glUniform1f)
+        return;
+    const auto found = g_bodyPrograms.find(g_program);
+    if (found != g_bodyPrograms.end() && found->second.amount >= 0 && found->second.set != 0.0f) {
+        real_glUniform1f(found->second.amount, 0.0f);
+        found->second.set = 0.0f;
+    }
+    // The tire mud too (u_mx_mud: on for each tire's draw - the bikes and riders share the shader, and drawn
+    // right after a tire, the watched rider's helmet came out a tire's mud all over), and the arm fade (yours).
+    const auto mud = g_mudUniform.find(g_program);
+    if (mud != g_mudUniform.end() && mud->second >= 0 && g_mudSet[g_program] != 0.0f) {
+        real_glUniform1f(mud->second, 0.0f);
+        g_mudSet[g_program] = 0.0f;
+    }
+    const auto arm = g_armPrograms.find(g_program);
+    if (arm != g_armPrograms.end() && arm->second.fade >= 0 && arm->second.set != 0.0f) {
+        real_glUniform1f(arm->second.fade, 0.0f);
+        arm->second.set = 0.0f;
+    }
+}
+
 void PaintBikeDirt(const DrawCall& draw, bool tire)
 {
     if (!g_program)
@@ -6935,7 +6966,11 @@ void PaintBikeDirt(const DrawCall& draw, bool tire)
     const SkinnedProgram* skin = FindSkinned(g_program);
     const bool riderDraw = skin && skin->bones > 0 && skin->bones <= kMaxBones && skin->centres >= skin->bones &&
                            skin->positions >= skin->bones && skin->rotations >= skin->bones && skin->haveView;
-    const bool riderDirtOn = !tire && cfg.shaders && cfg.riderDirt > 0.0 && real_glUniform4fv && p.params >= 0;
+    // (Not while the game's camera is on another rider - spectating in your race, watching: in its first person
+    // view the camera is in that rider's head, and it was taken for yours - your mud on it, its plain helmet
+    // caked solid.)
+    const bool spectating = replay::Spectating();
+    const bool riderDirtOn = !tire && !spectating && cfg.shaders && cfg.riderDirt > 0.0 && real_glUniform4fv && p.params >= 0;
     // (Your rider's gear and helmet: the rider dirt's look, the same all over.)
     // (which: 1 your rider's body, 2 your helmet - less on it: the user's "the helmet gets too much".)
     const auto RiderLook = [&](float which) {
@@ -6978,8 +7013,8 @@ void PaintBikeDirt(const DrawCall& draw, bool tire)
             logged.push_back(draw.count);
             Log("rider dirt: on your helmet (program %u, %d indices)", g_program, draw.count);
         }
-    } else if (!tire && cfg.shaders && cfg.bikeDirt > 0.0 && real_glUniformMatrix4fv && real_glUniformMatrix3fv && real_glUniform4fv &&
-        p.toBike >= 0 && p.bikeView >= 0) {
+    } else if (!tire && !spectating && cfg.shaders && cfg.bikeDirt > 0.0 && real_glUniformMatrix4fv && real_glUniformMatrix3fv &&
+        real_glUniform4fv && p.toBike >= 0 && p.bikeView >= 0) {
         const auto mv = g_programModelview.find(g_program);
         BodyFrame& f = CurrentBodyFrame();
         double toBike[16], where[3];

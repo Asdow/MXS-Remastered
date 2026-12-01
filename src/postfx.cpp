@@ -2164,6 +2164,12 @@ void FindOwnRider(double dt)
     r.haveJoints = false;
     if (g_skeletons.empty() || !g_frame.haveView)
         return;
+    // (The game's camera on another rider - spectating in your race, watching: none of those drawn is known to
+    // be you. In its first person view the camera is in that rider's head, and it was taken for yours: your
+    // dirt on it, and the vote for which rider in the race you are swung to it - the GoPro mounts and the 3rd
+    // person lock then stood down, taking the camera to be on you again.)
+    if (replay::Spectating())
+        return;
     const Vec3 eye = CameraPosition(g_frame.raw);
     // Your rider: the one whose nearest bone is nearest the camera.
     int best = -1;
@@ -8876,8 +8882,10 @@ void GamerTagsNow(int w, int h, bool stateSaved, GLint depthFunc = 0)
     // it follows a recorded rider's way exactly, as the one you spectate does. A saved replay: nobody's yours.)
     gamertags::Frame(now, true, reinterpret_cast<const float(*)[3]>(riders.data()), skins.data(), static_cast<int>(riders.size()),
                      gamertags::WatchingSavedReplay() ? -1 : own);
-    if (cfg.replayThirdLock)
+    if (cfg.replayThirdLock || cfg.replayCameras)  // (the GoPro mounts too: in a race of your own, spectating)
         PickFollowed(riders);
+    else
+        g_followingOther = false;
     if (watching)
         PickWatched(riders, now);
     else
@@ -10147,6 +10155,8 @@ bool OwnPosition(double position[3])
     // model's origin: that can sit metres from the bike (one sat 7 m from it, beside the start gate it
     // was in), and as the bike turned it swung round it, past the timing gates' ends.
     const double now = Seconds();
+    if (replay::Spectating())
+        return false;  // (on another rider: yours isn't known - see FindOwnRider)
     if (g_rider.seen && g_riderTime >= 0 && now - g_riderTime < 0.25) {
         position[0] = g_rider.position.x;
         position[1] = g_rider.position.y;

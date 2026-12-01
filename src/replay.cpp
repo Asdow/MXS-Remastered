@@ -86,7 +86,8 @@ constexpr double kFirstLeave     = 2.0;
 constexpr double kFirstEnter     = 0.15;
 constexpr double kFirstGone      = 0.25;
 
-constexpr int kMaxRiders = 64;
+constexpr int kMaxRiders = 512;  // (skinned draws a frame: a rider is several, and a race of 40 bots with its
+                                 // flaggers filled 64 before the rider followed was drawn - the lock lost it)
 constexpr int kMaxBones  = 256;
 
 struct Detection {
@@ -107,6 +108,8 @@ struct ReplayCamera {
 struct Chase {
     bool   haveRider     = false;
     Vec3   offset;               // rider minus the replay camera, in its axes (right, up, back), smoothed
+    bool   haveMeasured  = false;
+    Vec3   measured;             // the same as last measured (not smoothed): where the rider followed is looked for
     bool   haveLastRider = false;
     Vec3   lastRider;
     double lastTime      = -1;
@@ -196,7 +199,9 @@ int Chosen()
 }
 // Riders' heads looked for, to tell the game's first person view while watching (and to film from):
 // with a GoPro mount chosen.
-bool FirstCandidate() { return !g_detect.active && g_watching && GetConfig().replayCameras; }
+// (Watching - a saved replay, a race you're not in - or in a race of your own with the game's camera on
+// another rider: the GoPro mounts only came on watching, never while you spectated in a race you're in.)
+bool FirstCandidate() { return !g_detect.active && (g_watching || g_followingOther) && GetConfig().replayCameras; }
 bool OnHead(int camera) { return camera == kHelmetCamera; }
 constexpr int kChestMount   = 3;  // Config::replayMount
 bool SideMount(int mount) { return mount == 1 || mount == 2; }
@@ -341,7 +346,7 @@ int UpdateFirst(double contentTime)
 // camera, in the camera's axes.
 Vec3 MeasureOffset()
 {
-    const Chase& c = g_chase;
+    Chase& c = g_chase;
     const Vec3 lookAt{ 0, 0, -kReplayDistance };
     const auto Nearest = [](Vec3 around, double within) {
         int best = -1;
@@ -354,11 +359,16 @@ Vec3 MeasureOffset()
         }
         return best;
     };
-    int rider = c.haveRider ? Nearest(g_camera.pos + ToWorld(c.offset), 3.0) : -1;
+    // (Where it was last measured, not the smoothed offset: that trails the rider, and in a pack another
+    // rider passing nearer it took over.)
+    int rider = c.haveRider ? Nearest(g_camera.pos + ToWorld(c.haveMeasured ? c.measured : c.offset), 3.0) : -1;
     if (rider < 0)
         rider = Nearest(g_camera.pos + ToWorld(lookAt), 8.0);
-    if (rider >= 0)
-        return ToCamera(g_riders[rider] - g_camera.pos);
+    if (rider >= 0) {
+        c.measured = ToCamera(g_riders[rider] - g_camera.pos);
+        c.haveMeasured = true;
+        return c.measured;
+    }
     // No bones this frame (or none near): keep the last offset, or aim where the camera looks.
     return c.haveRider ? c.offset : lookAt;
 }
@@ -581,7 +591,11 @@ void ObserveBones(const float* positions, int count)
     Vec3 sum;
     for (int i = 0; i < count; ++i)
         sum = sum + Vec3{ positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2] };
-    g_riders[g_riderCount++] = sum / count;
+    const Vec3 middle = sum / count;
+    // (A rider's pieces, one after another with the same bones: once.)
+    if (g_riderCount > 0 && Length(g_riders[g_riderCount - 1] - middle) < 1e-3)
+        return;
+    g_riders[g_riderCount++] = middle;
 }
 
 // One frame of the replay camera's signature (kReplayPitchDeg) into d: why a replay that was
@@ -756,6 +770,7 @@ void SetWatching(bool watching) { g_watching = watching; }
 void SetFollowingOther(bool other) { g_followingOther = other; }
 
 bool FilmingWatchedRider() { return g_first.active && g_mode == Mode::Helmet; }
+bool Spectating() { return g_first.active || (g_detect.active && (g_watching || g_followingOther)); }
 
 bool Collecting() { return g_detect.active || FirstCandidate(); }
 

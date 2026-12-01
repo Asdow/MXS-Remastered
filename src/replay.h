@@ -66,6 +66,11 @@ bool Collecting();
 // A GoPro mount filming the rider watched in the game's first person view: the game leaves that rider's
 // torso and helmet out there (it draws only the arms and legs), so they're drawn for it (proc_hooks).
 bool FilmingWatchedRider();
+// The camera is on another rider as the replay cameras know it: the game's first person view of a rider being
+// watched (the GoPro mounts on), or the game's spectator camera while watching or following someone else. Not
+// only "the nearest rider in front of the camera isn't you" (riding close behind someone in 3rd person, that's
+// them): nothing on screen is taken for your rider while it holds.
+bool Spectating();
 
 // With the first person mod off (Update() isn't called then): whether view, the frame's raw
 // camera, is the game's replay camera, told the same way Update() tells it. Logs nothing and
