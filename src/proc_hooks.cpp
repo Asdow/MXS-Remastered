@@ -2155,9 +2155,9 @@ void NoteFlagDraw(const SkinnedProgram& skin, const DrawCall& draw)
         const float dx = flag->samples[i][0] - v[0], dy = flag->samples[i][1] - v[1], dz = flag->samples[i][2] - v[2];
         spread = std::fmax(spread, std::sqrt(dx * dx + dy * dy + dz * dz));
     }
-    // Waved: swept about by over half its length within the second (idle sways a little; on the ground, crossed:
-    // still).
-    const bool waving = spread > 0.5f * flag->rest;
+    // Waved: swept about by most of its length within the second (on the ground, crossed: still; idle sways -
+    // up to ~0.7 of its length in the user's log, read as waved again and again: the wave went past 1.2).
+    const bool waving = spread > 0.9f * flag->rest;
     if (waving)
         flag->wavedAt = now;
     if (waving != flag->waving || !flag->logged) {
@@ -3858,9 +3858,14 @@ unsigned RacingFlagsWaving()
         wasFinished = finished;
     }
     const bool fromRace[3] = { riderDown, lastLap, finished };
+    // (The race counted: its white and checkered alone - a flagger's idle sway once read as its white waved,
+    // before the last lap. The yellow only ever from a rider down ahead of you - never a flagger's: the user.)
+    const bool raceKnown = haveBoard && board.clock > 0;
     for (int c = 0; c < 3; ++c) {
         bool waving = fromRace[c];  // (and any flag of this colour seen waving in the last 1.5 s)
         for (const WavedFlag& f : g_wavedFlags) {
+            if ((raceKnown && c != 0) || c == 0)
+                break;
             const auto colour = g_flagColours.find(f.texture);
             if (colour != g_flagColours.end() && colour->second == kFlagIsYellow + c && now - f.wavedAt <= 1.5)
                 waving = true;
