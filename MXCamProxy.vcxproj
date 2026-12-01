@@ -105,6 +105,7 @@
     <ClCompile Include="src\laptimer.cpp" />
     <ClCompile Include="src\gamertags.cpp" />
     <ClCompile Include="src\tilled.cpp" />
+    <ClCompile Include="src\stadiumlights.cpp" />
     <ClCompile Include="src\standings.cpp" />
     <ClCompile Include="src\replayfeed.cpp" />
     <ClCompile Include="src\gamepad.cpp" />
@@ -139,6 +140,7 @@
     <ClInclude Include="src\laptimer.h" />
     <ClInclude Include="src\gamertags.h" />
     <ClInclude Include="src\tilled.h" />
+    <ClInclude Include="src\stadiumlights.h" />
     <ClInclude Include="src\standings.h" />
     <ClInclude Include="src\replayfeed.h" />
     <ClInclude Include="src\gamepad.h" />

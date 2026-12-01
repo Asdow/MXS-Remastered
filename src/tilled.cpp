@@ -997,14 +997,16 @@ std::string FindFile(const std::string& wanted)
 double Linear(double v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); }
 
 // A picture's average colour (linear), weighed by its opacity; false: not a picture that can be read.
-bool AverageColour(const std::string& bytes, double rgb[3], double& weight)
+bool AverageColour(const std::string& bytes, double rgb[3], double& weight, double* coverage = nullptr)
 {
     rgb[0] = rgb[1] = rgb[2] = weight = 0;
+    double samples = 0;
     const auto Add = [&](const uint8_t* p, bool alpha) {
         const double a = alpha ? p[3] / 255.0 : 1.0;
         for (int k = 0; k < 3; ++k)
             rgb[k] += Linear(p[k] / 255.0) * a;
         weight += a;
+        samples += 1;
     };
     if (bytes.size() > 2 && bytes[0] == 'P' && bytes[1] == '6') {  // PPM
         int w = 0, h = 0, top = 0, used = 0;
@@ -1069,6 +1071,8 @@ bool AverageColour(const std::string& bytes, double rgb[3], double& weight)
     } else {
         return false;
     }
+    if (coverage)
+        *coverage = samples > 0 ? weight / samples : 0.0;
     if (weight <= 0)
         return false;
     for (int k = 0; k < 3; ++k)
@@ -1433,6 +1437,14 @@ void SetHeights(int width, double low, double high)
 }
 
 unsigned Generation() { return TheState().generation; }
+
+std::string ReadGameFile(const std::string& name) { return FindFile(name); }
+
+bool PictureColour(const std::string& bytes, double rgb[3], double& coverage)
+{
+    double weight = 0;
+    return AverageColour(bytes, rgb, weight, &coverage);
+}
 
 double PaintYellow()
 {

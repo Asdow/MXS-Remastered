@@ -275,6 +275,11 @@ uniform float u_headPower[12];  // each one's strength (0..1: fading in and out 
 uniform vec3  u_headBeam;       // radians: the beam's half-width, the middle of it below level, its half-height
 uniform vec3  u_headColor;      // the light's colour (white or amber, Config::headlightAmber)
 uniform float u_headReach;      // how far it reaches (1 = level; more aimed up, less aimed down)
+uniform int   u_stadiumCount;   // the stadium lights (Config::stadiumLights): the nearest light towers' (a pole's lamps as one)
+uniform vec3  u_stadiumPos[16]; // view space: the lamps' middle
+uniform vec3  u_stadiumAim[16]; // view space: where they shine (down and in, toward the track)
+uniform vec3  u_stadiumColor[16]; // their colour x how many lamps (x the setting's strength)
+uniform float u_stadiumReach;   // game units: half as bright this far off
 uniform float u_snow;           // WEATHER: 0..1 snow on the ground and an overcast sky (0: no weather)
 uniform float u_snowAmount;     // how much of it lies on the ground (Config::snowAmount: 0.75 the snow as it was made)
 uniform float u_leaves;         // WEATHER autumn: how many leaves lie on the ground (Config::leafAmount; 0 off)
@@ -391,6 +396,34 @@ float HeadlightOne(vec3 p, vec3 n, int i)
     float reach = (1.0 / (1.0 + d * d / (144.0 * u_headReach * u_headReach))) *
                   (1.0 - smoothstep(45.0 * u_headReach, 70.0 * u_headReach, d));
     return cone * hot * own * facing * reach;
+}
+
+)GLSL" R"GLSL(
+// The stadium lights on a surface: each light tower (or a stadium roof's cluster of lamps) a floodlight
+// high up, shining down and in toward the track - most in the middle of its aim, some all round it (the
+// spill) - fading with the distance (half as bright u_stadiumReach off, gone at three times that), and
+// lighting only what faces it. No shadows (the poles are far up, many and all round).
+// onGround: 1 the terrain, 0 anything standing on it. What stands on it - a rider, a bike - is lit nearly
+// evenly all round (a stadium's lights come from every side): its facing found from the depth is only its
+// model's flat triangles, and lit by it the rider's gear showed every one of them, in blocks.
+vec3 StadiumLight(vec3 albedo, vec3 p, vec3 n, float onGround)
+{
+    vec3 sum = vec3(0.0);
+    float reach2 = u_stadiumReach * u_stadiumReach;
+    for (int i = 0; i < u_stadiumCount; ++i) {
+        vec3 l = u_stadiumPos[i] - p;
+        float d2 = dot(l, l);
+        if (d2 > 9.0 * reach2)
+            continue;
+        float d = sqrt(d2);
+        l /= max(d, 1e-4);
+        float towards = dot(n, l);
+        float facing = mix(0.7 + 0.3 * clamp(towards * 0.5 + 0.5, 0.0, 1.0), max(towards, 0.0), onGround);
+        float cone = mix(0.3, 1.0, smoothstep(0.35, 0.85, dot(-l, u_stadiumAim[i])));
+        float fall = (1.0 / (1.0 + d2 / reach2)) * (1.0 - smoothstep(2.0 * u_stadiumReach, 3.0 * u_stadiumReach, d));
+        sum += u_stadiumColor[i] * (facing * cone * fall);
+    }
+    return albedo * sum;
 }
 
 vec3 Headlight(vec3 albedo, vec3 p, vec3 n)
@@ -1479,12 +1512,19 @@ void main()
     if (sky) {
         c = SkyLook(c, dir);
     } else if (overSky || seeShare > 0.999) {
+        vec3 own = c;
         c = SeeThroughLook(c, p, dir, overSky);
+        // The stadium lights on it too (a tree, a cut-out person, a picture's not-quite-clear background - drawn
+        // without depth): as on the ground it stands on (the depth behind it), so it's lit with what's round it.
+        // (Left unlit, every cut-out person stood in a dark box on the lit ground.)
+        if (u_stadiumCount > 0 && !overSky && u_depthOk > 0.5)
+            c += StadiumLight(own, p, NormalAt(u_depth, v_uv, p), 0.0);
     } else {
         vec3 seenThrough = seeShare > 0.0 ? SeeThroughLook(c, p, dir, false) : c;
         float z = -p.z;
         vec3 albedo = c;  // what the headlight lights: the surface before the sun's shadows
         vec3 nView = vec3(0.0, 0.0, 1.0);
+        float lightOnGround = 0.0;  // (the stadium lights': the terrain, or something on it)
         if (u_depthOk > 0.5) {
             nView = NormalAt(u_depth, v_uv, p);
             float ground = 0.0;
@@ -1492,6 +1532,7 @@ void main()
                 float tz = LinearZ(textureLod(u_terrainDepth, v_uv, 0.0).r);
                 ground = 1.0 - smoothstep(0.002 * z + 0.004, 0.006 * z + 0.02, abs(tz - z));
             }
+            lightOnGround = ground;
             vec3 nWorld = normalize(u_viewToWorld * nView);
             // The scene's own ambient and sun here, gathered once: the rut's lighting below is
             // asked for at the same place the game's picture was, and the two are then weighed
@@ -1717,6 +1758,27 @@ void main()
         }
         if (u_headlight > 0.0)
             c += Headlight(albedo, p, nView);
+        if (u_stadiumCount > 0) {
+            // (Where something see-through was drawn after the snapshot with depth of its own - a picture
+            // of a person, a flare - but left the colour as it was there (its clear corners), what's seen is
+            // what was behind it: lit there, as it faces. Lit as the picture's flat face, a box showed
+            // round every cut-out person, darker than the ground round it.)
+            vec3 lp = p, ln = nView;
+            bool lit = true;
+            if (u_seeShotOn > 0.5) {
+                float sd = textureLod(u_seeDepth, v_uv, 0.0).r;
+                if (sd > d + 1e-7) {
+                    vec3 drawn = texture(u_color, v_uv).rgb, shot = textureLod(u_seeShot, v_uv, 0.0).rgb;
+                    if (all(lessThan(abs(drawn - shot), vec3(1.5 / 255.0)))) {
+                        lit = !IsSky(sd);
+                        lp = ViewPos(v_uv, min(sd, 0.99999));
+                        ln = NormalAt(u_seeDepth, v_uv, lp);
+                    }
+                }
+            }
+            if (lit)
+                c += StadiumLight(albedo, lp, ln, lightOnGround);
+        }
         if (u_flash > 0.0) {
             // Lightning: the whole sky lights everything for a moment - from above, more toward the
             // strike. (Fading with the haze: the distance is lit as the haze is, above.)
@@ -1854,6 +1916,84 @@ void main()
     }
     float a = across * along * v_alpha * seen;
     o_color = vec4(v_light * a, a);  // premultiplied
+}
+)GLSL";
+
+// ---- The stadium lights' glow (Config::stadiumLights): drawn into the HDR image after the composite ----
+// Each of u_count lamps (6 vertices of a quad from gl_VertexID, facing the camera): a small white-hot core
+// and a soft halo round it, bright enough to bloom. Seen or not as a whole, by the scene's depth at the
+// lamp and round it (five taps): a lamp behind a stand or a hill is hidden, one in front of the roof or
+// the sky shows - with a few metres' grace, as a lamp sits in its own fixture.
+constexpr const char* kGlowVertex = R"GLSL(
+uniform sampler2D u_depth;   // the scene's: as it was before anything see-through was drawn (the see-through
+                             // snapshot's, when there is one: a flare's or a cut-out person's own depth hid
+                             // the lamps behind it, flickering as the camera moved), else as drawn
+uniform mat4  u_proj, u_invProj;
+uniform vec4  u_glowPos[64];    // view space: the lamp's middle, and its halo's radius (game units)
+uniform vec4  u_glowColor[64];  // its colour x brightness, and its core's radius (game units)
+uniform float u_pixel;       // game units per pixel at one unit away
+uniform float u_metre;
+out vec2  v_q;               // across the quad, -1..1
+out vec3  v_colour;
+out float v_core;            // the core's radius, over the quad's
+
+float SceneZ(vec2 uv)
+{
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))
+        return 1e9;  // (off screen: nothing known in front)
+    float d = textureLod(u_depth, uv, 0.0).r;
+    if (d >= 0.999999)
+        return 1e9;  // (the sky)
+    float n = d * 2.0 - 1.0;
+    return -(u_invProj[2][2] * n + u_invProj[3][2]) / (u_invProj[2][3] * n + u_invProj[3][3]);
+}
+
+void main()
+{
+    int lamp = gl_VertexID / 6, corner = gl_VertexID - lamp * 6;
+    vec2 c = vec2((corner == 1 || corner == 2 || corner == 4) ? 1.0 : -1.0,
+                  (corner == 2 || corner == 4 || corner == 5) ? 1.0 : -1.0);
+    vec3 centre = u_glowPos[lamp].xyz;
+    float z = -centre.z;
+    v_q = c;
+    v_colour = vec3(0.0);
+    v_core = 0.1;
+    if (z < 0.5 * u_metre) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);  // (behind the camera, or right at it: none)
+        return;
+    }
+    float radius = max(u_glowPos[lamp].w, 4.0 * u_pixel * z);
+    float core = max(u_glowColor[lamp].w, 1.2 * u_pixel * z);
+    // Seen? The scene at the lamp and a core's width round it, against the lamp's own distance.
+    vec4 clip = u_proj * vec4(centre, 1.0);
+    vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+    vec2 step = vec2(abs(u_proj[0][0]), abs(u_proj[1][1])) * (0.5 * core / z);  // (the core's radius, in the picture)
+    float grace = max(3.0 * u_metre, 0.04 * z);
+    float seen = 0.0;
+    vec2 taps[5] = vec2[5](vec2(0.0), vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
+    for (int k = 0; k < 5; ++k)
+        seen += clamp((SceneZ(uv + taps[k] * step) - (z - grace)) / grace + 1.0, 0.0, 1.0);
+    seen /= 5.0;
+    v_colour = u_glowColor[lamp].rgb * seen * smoothstep(2.0 * u_metre, 6.0 * u_metre, z);
+    v_core = core / radius;
+    gl_Position = u_proj * vec4(centre + vec3(c * radius, 0.0), 1.0);
+}
+)GLSL";
+
+constexpr const char* kGlowFragment = R"GLSL(
+in vec2  v_q;
+in vec3  v_colour;
+in float v_core;
+out vec4 o_color;
+
+void main()
+{
+    float r2 = dot(v_q, v_q);
+    if (r2 >= 1.0 || v_colour.r + v_colour.g + v_colour.b <= 0.0)
+        discard;
+    float halo = (1.0 - r2) * (1.0 - r2) * exp(-r2 * 3.0);
+    float core = exp(-r2 / max(v_core * v_core, 1e-5));
+    o_color = vec4(v_colour * (0.22 * halo + 3.0 * core), 0.0);  // (added onto the picture; its alpha kept)
 }
 )GLSL";
 

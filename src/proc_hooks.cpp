@@ -72,6 +72,7 @@
 #include "terrain.h"
 #include "texfilter.h"
 #include "tilled.h"
+#include "stadiumlights.h"
 
 namespace mxcam {
 namespace {
@@ -2482,6 +2483,7 @@ void NoteTerrainUniform(GLint location, GLsizei count, const GLfloat* value, int
             postfx::MarksNewTrack();  // the ground of the marks is another track's as well
             laptimer::NewTrack();     // (and the laps timed: the old track's)
             tilled::NewTrack();       // (and the tilled rows learnt on it)
+            stadiumlights::NewTrack(); // (and its lamps)
             laptimer::SetTerrain(g_heightmapUpload[0][0]);  // (its spacing: which tracks it can be)
             g_variants.clear();
             g_loggedBigCasters = 0;  // (another track: log what's left out of it too)
@@ -2616,13 +2618,21 @@ void FillTerrain()
              terrain::LearntEdgeMasks());
 }
 
-// Tilled dirt: which track is loaded (tilled.h) - its heightmap's width and lowest and highest point,
-// read once a track from the game's own heightmap texture (the terrain program's u_heights, still
-// bound as its pass ends), only when tilled dirt asks. (Some milliseconds, once, as a track first shows.)
+// Tilled dirt and the stadium lights: which track is loaded (tilled.h, stadiumlights.h) - its heightmap's
+// width and lowest and highest point, and the heights themselves, read once a track from the game's own
+// heightmap texture (the terrain program's u_heights, still bound as its pass ends), only when one of them
+// asks. (Some milliseconds, once, as a track first shows.)
 void ReadHeightsForTilled()
 {
-    if (!tilled::WantsHeights() || !real_glGetUniformLocation || !real_glActiveTexture)
+    const bool tilledWants = tilled::WantsHeights(), lightsWant = stadiumlights::WantsHeights();
+    if ((!tilledWants && !lightsWant) || !real_glGetUniformLocation || !real_glActiveTexture)
         return;
+    const auto None = [&] {
+        if (tilledWants)
+            tilled::SetHeights(0, 0, 0);
+        if (lightsWant)
+            stadiumlights::SetHeights({}, 0, 0, 0, 0, 0);
+    };
     using PFN_GetUniformiv = void(APIENTRY*)(GLuint, GLint, GLint*);
     using PFN_GetTexLevelParameteriv = void(APIENTRY*)(GLenum, GLint, GLenum, GLint*);
     using PFN_GetTexImage = void(APIENTRY*)(GLenum, GLint, GLenum, GLenum, void*);
@@ -2634,8 +2644,8 @@ void ReadHeightsForTilled()
     if (getUniformiv && location >= 0)
         getUniformiv(g_program, location, &unit);
     if (!getLevel || !getImage || unit < 0 || unit >= 16 || !g_boundTextures[unit]) {
-        tilled::SetHeights(0, 0, 0);
-        Log("tilled dirt: the game's heightmap couldn't be read (unit %d)", static_cast<int>(unit));
+        None();
+        Log("tilled dirt / stadium lights: the game's heightmap couldn't be read (unit %d)", static_cast<int>(unit));
         return;
     }
     real_glActiveTexture(kTexture0Unit + unit);
@@ -2644,8 +2654,8 @@ void ReadHeightsForTilled()
     getLevel(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
     if (width <= 0 || height <= 0 || static_cast<long long>(width) * height > 4097ll * 4097ll) {
         real_glActiveTexture(kTexture0Unit + g_activeUnit);
-        tilled::SetHeights(0, 0, 0);
-        Log("tilled dirt: the game's heightmap is %d x %d: not read", static_cast<int>(width), static_cast<int>(height));
+        None();
+        Log("tilled dirt / stadium lights: the game's heightmap is %d x %d: not read", static_cast<int>(width), static_cast<int>(height));
         return;
     }
     std::vector<float> heights(static_cast<size_t>(width) * height);
@@ -2653,9 +2663,15 @@ void ReadHeightsForTilled()
     real_glActiveTexture(kTexture0Unit + g_activeUnit);
     const auto range = std::minmax_element(heights.begin(), heights.end());
     const float low = *range.first, high = *range.second;
-    tilled::SetHeightField(heights, static_cast<int>(width), static_cast<int>(height));
-    tilled::SetHeights(width, low, high);
-    Log("tilled dirt: the game's heightmap: %d x %d, %.4f..%.4f", static_cast<int>(width), static_cast<int>(height),
+    if (lightsWant) {
+        const double world = g_heightmapUpload[0][0] > 0 && g_heightmapUpload[1][0] > 0 ? g_heightmapUpload[0][0] / g_heightmapUpload[1][0] : 0.0;
+        stadiumlights::SetHeights(tilledWants ? heights : std::move(heights), static_cast<int>(width), static_cast<int>(height), low, high, world);
+    }
+    if (tilledWants) {
+        tilled::SetHeightField(std::move(heights), static_cast<int>(width), static_cast<int>(height));
+        tilled::SetHeights(width, low, high);
+    }
+    Log("tilled dirt / stadium lights: the game's heightmap: %d x %d, %.4f..%.4f", static_cast<int>(width), static_cast<int>(height),
         static_cast<double>(low), static_cast<double>(high));
 }
 
@@ -2673,6 +2689,7 @@ void FinishTerrainPass()
         postfx::MarksNewTrack();
         laptimer::NewTrack();  // (the lap timer's track and laps too)
         tilled::NewTrack();    // (and the tilled rows)
+        stadiumlights::NewTrack();  // (and its lamps)
         laptimer::SetTerrain(g_heightmapUpload[0][0]);
         g_variants.clear();
         g_mapProgram = g_program;
@@ -3972,6 +3989,7 @@ void StartTrace(double seconds)
     gamertags::Report();         // (and who the gamer tags took each rider for)
     postfx::RequestTagsReport(); // (and each one's tag drawn, or why not)
     tilled::Report();            // (and the tilled dirt's rows learnt)
+    stadiumlights::Report();     // (and the stadium lights found)
     g_trace = _wfsopen(path, L"w", _SH_DENYWR);
     if (!g_trace) {
         Log("trace: could not create %ls", path);

@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdio>
+#include <string>
 #include <vector>
 
 namespace mxcam {
@@ -61,6 +62,14 @@ struct Tile {
     std::vector<float> texels;
 };
 int TakeTiles(int max, std::vector<Tile>& out);
+
+// A file as the game finds it (thread-safe; slow - it may look through every .saf archive): name without
+// the '@' ("2025OMCN/flare/flare.png"), from the game folder or the personal folder, loose or in a .saf
+// archive. Empty: not found.
+std::string ReadGameFile(const std::string& name);
+// A PNG's or PPM's average colour (linear 0..1, weighed by its opacity) and how much of it is opaque (0..1,
+// its mean alpha). False: not a picture that can be read.
+bool PictureColour(const std::string& bytes, double rgb[3], double& coverage);
 
 // F11: how much of the track is learnt, and a picture of the rows (MXS_REMASTERED_tilled.bmp).
 void Report();

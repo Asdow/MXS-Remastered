@@ -52,6 +52,7 @@
 #include "postfx_shaders.h"
 #include "replay.h"
 #include "thunder.h"
+#include "stadiumlights.h"
 #include "tilled.h"
 #include "timeofday.h"
 
@@ -179,6 +180,8 @@ struct GLApi {
     void   (APIENTRY* Uniform2f)(GLint, GLfloat, GLfloat);
     void   (APIENTRY* Uniform3f)(GLint, GLfloat, GLfloat, GLfloat);
     void   (APIENTRY* Uniform1fv)(GLint, GLsizei, const GLfloat*);
+    void   (APIENTRY* Uniform3fv)(GLint, GLsizei, const GLfloat*);
+    void   (APIENTRY* Uniform4fv)(GLint, GLsizei, const GLfloat*);
     void   (APIENTRY* UniformMatrix3fv)(GLint, GLsizei, GLboolean, const GLfloat*);
     void   (APIENTRY* UniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat*);
     void   (APIENTRY* GenBuffers)(GLsizei, GLuint*);
@@ -280,6 +283,8 @@ bool LoadGL()
     MXCAM_LOAD(Uniform2f, "glUniform2f");
     MXCAM_LOAD(Uniform3f, "glUniform3f");
     MXCAM_LOAD(Uniform1fv, "glUniform1fv");
+    MXCAM_LOAD(Uniform3fv, "glUniform3fv");
+    MXCAM_LOAD(Uniform4fv, "glUniform4fv");
     MXCAM_LOAD(UniformMatrix3fv, "glUniformMatrix3fv");
     MXCAM_LOAD(UniformMatrix4fv, "glUniformMatrix4fv");
     MXCAM_LOAD(GenBuffers, "glGenBuffers");
@@ -543,6 +548,9 @@ struct Resources {
     Program rain;                                  // the rainfall (DrawRainfall; its vertex array is snowVao's kind)
     GLuint  rainVao = 0;
     bool    rainTried = false;
+    Program lampGlow;                              // the stadium lights' glow (DrawLampGlow)
+    GLuint  lampGlowVao = 0;
+    bool    lampGlowTried = false;
     Program splash;                                // where it lands (DrawSplashes)
     bool    splashTried = false;
     Program roost, roostProbe;                     // the dirt your rear tire throws (Roost) and its colour
@@ -6187,6 +6195,234 @@ void DrawRainfall(const double V[16], const double P[16], Vec3 eye, Vec3 up, Vec
     g_gl.BindVertexArray(g_res.vao);  // (the fullscreen triangle, for the passes after)
 }
 
+// ---- Stadium lights (Config::stadiumLights; stadiumlights.h) ------------------------------------
+// The loaded track's lamps (its light flares), and the same in groups as lights for the composite: a
+// pole's four lamps, a stadium roof's row, as one floodlight each (u_stadium*), aimed down and in.
+constexpr int    kMaxStadiumLights = 16;   // the composite's arrays (u_stadiumPos[16]...): the nearest
+constexpr int    kMaxLampGlows     = 64;   // the glow's (u_glowPos[64]): the nearest lamps
+constexpr double kLampJoinMetres   = 9.0;  // lamps nearer than this to a group's middle are one light
+struct StadiumLamps {
+    std::vector<stadiumlights::Lamp> lamps;
+    unsigned version = 0;
+    struct Light {
+        Vec3   pos, aim, colour;  // world; colour x lamps (each as strong as its size over a floodlight's 150)
+        double power = 0;
+    };
+    std::vector<Light> lights;
+};
+StadiumLamps g_stadium;
+
+// A lamp's colour as the setting has it: a white one warm or cool, a coloured one (a red warning light) its own.
+Vec3 LampTint(double r, double g, double b, int choice)
+{
+    const double top = std::fmax(r, std::fmax(g, b)), low = std::fmin(r, std::fmin(g, b));
+    const bool white = top > 0 && low / top > 0.75;
+    if (white && choice == 1)
+        return Vec3{ 1.0, 0.8, 0.58 };
+    if (white && choice == 2)
+        return Vec3{ 0.8, 0.9, 1.0 };
+    return Vec3{ r, g, b };
+}
+
+// Once a frame (the setting on): the lamps, and their groups when they've changed.
+bool StadiumLampsNow()
+{
+    const unsigned before = g_stadium.version;
+    stadiumlights::Lamps(g_stadium.lamps, g_stadium.version);
+    if (g_stadium.version != before) {
+        g_stadium.lights.clear();
+        const double join = kLampJoinMetres * g_unitsPerMetre;
+        std::vector<double> grounds;
+        for (const stadiumlights::Lamp& l : g_stadium.lamps) {
+            const double power = l.size / 150.0;
+            StadiumLamps::Light* into = nullptr;
+            for (StadiumLamps::Light& g : g_stadium.lights) {
+                const Vec3 middle = g.pos * (1.0 / g.power);
+                if (Length(Vec3{ l.x - middle.x, l.y - middle.y, l.z - middle.z }) < join) {
+                    into = &g;
+                    break;
+                }
+            }
+            if (!into) {
+                g_stadium.lights.push_back(StadiumLamps::Light{});
+                grounds.push_back(0.0);
+                into = &g_stadium.lights.back();
+            }
+            // (Summed by power while gathering: divided out below.)
+            into->pos = into->pos + Vec3{ l.x, l.y, l.z } * power;
+            into->colour = into->colour + Vec3{ l.r, l.g, l.b } * power;
+            grounds[static_cast<size_t>(into - g_stadium.lights.data())] += l.ground * power;
+            into->power += power;
+        }
+        // Aimed down and in: at the ground part way from under it toward the middle of all of them (a
+        // track's poles stand round it and light it; a roof's lamps over the middle shine straight down).
+        Vec3 middle{ 0, 0, 0 };
+        double total = 0;
+        for (StadiumLamps::Light& g : g_stadium.lights) {
+            const double ground = grounds[static_cast<size_t>(&g - g_stadium.lights.data())] / g.power;
+            g.pos = g.pos * (1.0 / g.power);
+            g.colour = g.colour * (1.0 / g.power);
+            g.aim = Vec3{ g.pos.x, ground, g.pos.z };  // (for now: the ground under it)
+            middle = middle + g.pos * g.power;
+            total += g.power;
+        }
+        if (total > 0)
+            middle = middle * (1.0 / total);
+        for (StadiumLamps::Light& g : g_stadium.lights) {
+            const Vec3 target{ g.pos.x + (middle.x - g.pos.x) * 0.5, g.aim.y, g.pos.z + (middle.z - g.pos.z) * 0.5 };
+            g.aim = Normalize(target - g.pos);
+        }
+        Log("stadium lights: %d lamps as %d lights", static_cast<int>(g_stadium.lamps.size()), static_cast<int>(g_stadium.lights.size()));
+    }
+    return !g_stadium.lamps.empty();
+}
+
+bool MakeLampGlowProgram()
+{
+    if (g_res.lampGlowTried)
+        return g_res.lampGlow.id != 0;
+    g_res.lampGlowTried = true;
+    std::string error;
+    for (const char* version : { "#version 150\n", "#version 130\n" }) {
+        const GLuint vs = CompileShader(kVertexShader, version, shaders::kGlowVertex, nullptr, error);
+        if (!vs)
+            continue;
+        const GLuint fs = CompileShader(kFragmentShader, version, shaders::kGlowFragment, nullptr, error);
+        if (!fs) {
+            g_gl.DeleteShader(vs);
+            continue;
+        }
+        const GLuint program = g_gl.CreateProgram();
+        g_gl.AttachShader(program, vs);
+        g_gl.AttachShader(program, fs);
+        g_gl.LinkProgram(program);
+        g_gl.DeleteShader(vs);
+        g_gl.DeleteShader(fs);
+        GLint linked = 0;
+        g_gl.GetProgramiv(program, kLinkStatus, &linked);
+        if (!linked) {
+            g_gl.DeleteProgram(program);
+            continue;
+        }
+        g_res.lampGlow.id = program;
+        g_gl.GenVertexArrays(1, &g_res.lampGlowVao);  // no attributes: everything comes from gl_VertexID
+        Log("postfx: the stadium lights' glow ready (%s)", version[10] == '5' ? "GLSL 150" : "GLSL 130");
+        return true;
+    }
+    LogInfo("the stadium lights' glow couldn't be built (their light on the ground still works)", error);
+    return false;
+}
+
+// The nearest of the lamps (or the lights) to the camera, nearest first: up to max of them, each with how
+// much of it to show - those near the cut fade out (the next one in from beyond it fades in), so one
+// leaving the nearest max as the camera moves goes smoothly (it popped: the stadium lights flickered).
+template <typename T>
+struct Near {
+    const T* item;
+    double   share;
+};
+template <typename T, typename Where>
+std::vector<Near<T>> Nearest(const std::vector<T>& all, Vec3 camera, size_t max, Where where)
+{
+    std::vector<std::pair<double, const T*>> order;
+    order.reserve(all.size());
+    for (const T& t : all) {
+        const Vec3 d = where(t) - camera;
+        order.push_back({ d.x * d.x + d.y * d.y + d.z * d.z, &t });
+    }
+    const size_t n = std::min(max, order.size()), sorted = std::min(max + 1, order.size());
+    std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(sorted), order.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+    // (The first left out: those within 25% of its distance fade toward it.)
+    const double cut = order.size() > max ? std::sqrt(order[max].first) : 0.0;
+    std::vector<Near<T>> out;
+    for (size_t i = 0; i < n; ++i) {
+        const double d = std::sqrt(order[i].first);
+        out.push_back({ order[i].second, cut > 0 ? Clamp((cut - d) / (0.25 * cut), 0.0, 1.0) : 1.0 });
+    }
+    return out;
+}
+
+// The lamps' glow, into the HDR image (before the bloom: it blooms).
+void DrawLampGlow(const double V[16], const double P[16], int h)
+{
+    const Config& cfg = GetConfig();
+    if (!cfg.stadiumLights || cfg.lightsGlow <= 0.0 || g_stadium.lamps.empty() || !MakeLampGlowProgram())
+        return;
+    const Vec3 camera = CameraPosition(V);
+    const auto nearest = Nearest(g_stadium.lamps, camera, kMaxLampGlows,
+                                 [](const stadiumlights::Lamp& l) { return Vec3{ l.x, l.y, l.z }; });
+    float pos[kMaxLampGlows][4] = {}, colour[kMaxLampGlows][4] = {};
+    int count = 0;
+    for (const Near<stadiumlights::Lamp>& pick : nearest) {
+        const stadiumlights::Lamp* l = pick.item;
+        const Vec3 v = TransformPoint(V, Vec3{ l->x, l->y, l->z });
+        const Vec3 tint = LampTint(l->r, l->g, l->b, cfg.lightsColor) * pick.share;
+        pos[count][0] = static_cast<float>(v.x);
+        pos[count][1] = static_cast<float>(v.y);
+        pos[count][2] = static_cast<float>(v.z);
+        pos[count][3] = static_cast<float>(l->size * 0.07 * cfg.lightsGlowSize);
+        colour[count][0] = static_cast<float>(tint.x * cfg.lightsGlow);
+        colour[count][1] = static_cast<float>(tint.y * cfg.lightsGlow);
+        colour[count][2] = static_cast<float>(tint.z * cfg.lightsGlow);
+        colour[count][3] = static_cast<float>(l->size * 0.006 * std::sqrt(cfg.lightsGlowSize));
+        ++count;
+    }
+    if (count == 0)
+        return;
+    Program& p = g_res.lampGlow;
+    g_gl.UseProgram(p.id);
+    g_gl.BindVertexArray(g_res.lampGlowVao);
+    g_gl.UniformMatrix4fv(p["u_proj"], 1, GL_FALSE, g_m.proj);
+    g_gl.UniformMatrix4fv(p["u_invProj"], 1, GL_FALSE, g_m.invProj);
+    g_gl.Uniform4fv(p["u_glowPos[0]"], count, &pos[0][0]);
+    g_gl.Uniform4fv(p["u_glowColor[0]"], count, &colour[0][0]);
+    g_gl.Uniform1f(p["u_pixel"], static_cast<float>(2.0 / (std::fmax(std::fabs(P[5]), 1e-3) * h)));
+    g_gl.Uniform1f(p["u_metre"], static_cast<float>(g_unitsPerMetre));
+    Bind(p, "u_depth", 0, g_frame.seeShot && g_res.seeDepth ? g_res.seeDepth : g_res.depth);
+    g_gl.BindFramebuffer(kDrawFramebuffer, g_res.hdr.fbo);
+    g_gl.Viewport(0, 0, g_res.hdr.w, g_res.hdr.h);
+    g_gl.Disable(GL_CULL_FACE);
+    g_gl.Enable(GL_BLEND);
+    g_gl.BlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);  // (added; the image's alpha kept)
+    g_gl.BlendEquationSeparate(kFuncAdd, kFuncAdd);
+    g_gl.DrawArrays(GL_TRIANGLES, 0, count * 6);
+    g_gl.Disable(GL_BLEND);
+    g_gl.BindVertexArray(g_res.vao);  // (the fullscreen triangle, for the passes after)
+}
+
+// The lights for the composite (u_stadium*): the nearest, in view space.
+void StadiumLightUniforms(Program& p, const double V[16], bool on)
+{
+    const Config& cfg = GetConfig();
+    int count = 0;
+    float pos[kMaxStadiumLights][3] = {}, aim[kMaxStadiumLights][3] = {}, colour[kMaxStadiumLights][3] = {};
+    if (on && cfg.stadiumLights && cfg.lightsGround > 0.0 && !g_stadium.lights.empty()) {
+        const auto nearest = Nearest(g_stadium.lights, CameraPosition(V), kMaxStadiumLights,
+                                     [](const StadiumLamps::Light& l) { return l.pos; });
+        for (const Near<StadiumLamps::Light>& pick : nearest) {
+            const StadiumLamps::Light* l = pick.item;
+            const Vec3 v = TransformPoint(V, l->pos), a = WorldToEye(V, l->aim);
+            const Vec3 tint = LampTint(l->colour.x, l->colour.y, l->colour.z, cfg.lightsColor) *
+                              (0.32 * l->power * cfg.lightsGround * pick.share);
+            const double values[3][3] = { { v.x, v.y, v.z }, { a.x, a.y, a.z }, { tint.x, tint.y, tint.z } };
+            for (int k = 0; k < 3; ++k) {
+                pos[count][k] = static_cast<float>(values[0][k]);
+                aim[count][k] = static_cast<float>(values[1][k]);
+                colour[count][k] = static_cast<float>(values[2][k]);
+            }
+            ++count;
+        }
+    }
+    g_gl.Uniform1i(p["u_stadiumCount"], count);
+    if (count > 0) {
+        g_gl.Uniform3fv(p["u_stadiumPos[0]"], count, &pos[0][0]);
+        g_gl.Uniform3fv(p["u_stadiumAim[0]"], count, &aim[0][0]);
+        g_gl.Uniform3fv(p["u_stadiumColor[0]"], count, &colour[0][0]);
+        g_gl.Uniform1f(p["u_stadiumReach"], static_cast<float>(cfg.lightsReach * g_unitsPerMetre));
+    }
+}
+
 // ---- Roost: the dirt your rear tire throws (Config::roost; see shaders::kRoostVertex) ------------
 // Kicked up where your rear tire meets the ground, most when you're on the gas (your bike gaining
 // speed) and when it's sliding through a turn (pushed sideways hard), thrown out of the turn's
@@ -7469,6 +7705,8 @@ void Render(int w, int h)
         }
         const bool headlightOn = headCount > 0;
         g_rainHead.strength = 0.0;  // (the rain's: set below with the rest)
+        // The stadium lights (the nearest of the track's light towers).
+        StadiumLightUniforms(p, V, depthOk && cfg.stadiumLights && StadiumLampsNow());
         g_gl.Uniform1f(p["u_headlight"], headlightOn ? static_cast<float>(headlight) : 0.0f);
         g_gl.Uniform1i(p["u_headCount"], headCount);
         if (headlightOn) {
@@ -7704,6 +7942,8 @@ void Render(int w, int h)
         Roost(V, P, eye, up, dropColour, now, dt, h);  // (before the weather: the rain and snow fall in front of it)
     else
         g_roost.clear();
+    if (depthOk && cfg.stadiumLights)
+        DrawLampGlow(V, P, h);  // (behind the weather too)
     ReportOtherBikes();
     if (snowOn && cfg.snowfall > 0.0 && depthOk)
         DrawSnowfall(V, P, eye, up, flakeColour, now, dt, h);
@@ -8382,6 +8622,7 @@ void TilledFrame()
     const bool have = on && OwnPosition(yours);
     tilled::Frame(track, have ? yours : nullptr, Seconds(), g_unitsPerMetre);
     gamertags::FeedPaths(on);
+    stadiumlights::Frame(cfg.shaders && cfg.stadiumLights);
 }
 
 // The rows' map on the graphics card, on texture unit `unit` (made active here): made, or cleared for

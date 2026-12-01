@@ -388,6 +388,12 @@ std::vector<TunableValue> Tunables(const Config& c)
         { L"Graphics",  L"MarksEveryBike",       c.marksEveryBike ? 1.0 : 0.0 },
         { L"Graphics",  L"HeadlightEveryBike",   c.headlightEveryBike ? 1.0 : 0.0 },
         { L"Graphics",  L"HeadlightColor",       static_cast<double>(c.headlightColor) },
+        { L"Graphics",  L"StadiumLights",        c.stadiumLights ? 1.0 : 0.0 },
+        { L"Graphics",  L"LightsGlow",           c.lightsGlow },
+        { L"Graphics",  L"LightsGlowSize",       c.lightsGlowSize },
+        { L"Graphics",  L"LightsGround",         c.lightsGround },
+        { L"Graphics",  L"LightsReachM",         c.lightsReach },
+        { L"Graphics",  L"LightsColor",          static_cast<double>(c.lightsColor) },
         { L"Graphics",  L"DirtTexture",          static_cast<double>(c.dirtTexture) },
         { L"Graphics",  L"UltraGraphics",        c.dirtTexture >= 1 ? 1.0 : 0.0 },  // (hardpack, as older versions read it)
         { L"Graphics",  L"TireDirt",             c.tireDirt },
@@ -639,6 +645,12 @@ void CopyTunables(const Config& from, Config& to)
     to.marksEveryBike       = from.marksEveryBike;
     to.headlightEveryBike   = from.headlightEveryBike;
     to.headlightColor       = from.headlightColor;
+    to.stadiumLights        = from.stadiumLights;
+    to.lightsGlow           = from.lightsGlow;
+    to.lightsGlowSize       = from.lightsGlowSize;
+    to.lightsGround         = from.lightsGround;
+    to.lightsReach          = from.lightsReach;
+    to.lightsColor          = from.lightsColor;
     to.dirtTexture          = from.dirtTexture;
     to.weather              = from.weather;
     to.rainfall             = from.rainfall;
@@ -1026,6 +1038,12 @@ Config ParseConfig(const Config& base)
     c.marksEveryBike   = ReadInt(L"Graphics", L"MarksEveryBike", c.marksEveryBike) != 0;
     c.headlightEveryBike = ReadInt(L"Graphics", L"HeadlightEveryBike", c.headlightEveryBike) != 0;
     c.headlightColor   = Clamp(ReadInt(L"Graphics", L"HeadlightColor", c.headlightColor), 0, 2);
+    c.stadiumLights    = ReadInt(L"Graphics", L"StadiumLights", c.stadiumLights) != 0;
+    c.lightsGlow       = Clamp(ReadDouble(L"Graphics", L"LightsGlow", c.lightsGlow), 0.0, 2.0);
+    c.lightsGlowSize   = Clamp(ReadDouble(L"Graphics", L"LightsGlowSize", c.lightsGlowSize), 0.25, 3.0);
+    c.lightsGround     = Clamp(ReadDouble(L"Graphics", L"LightsGround", c.lightsGround), 0.0, 2.0);
+    c.lightsReach      = Clamp(ReadDouble(L"Graphics", L"LightsReachM", c.lightsReach), 15.0, 200.0);
+    c.lightsColor      = Clamp(ReadInt(L"Graphics", L"LightsColor", c.lightsColor), 0, 2);
     // The dirt's texture; an ini (or a shared code) from before it was a choice: its Better dirt is hardpack.
     c.dirtTexture      = ReadInt(L"Graphics", L"DirtTexture", 0);
     if (c.dirtTexture <= 0 && ReadInt(L"Graphics", L"UltraGraphics", 0) != 0)

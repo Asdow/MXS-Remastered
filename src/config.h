@@ -193,6 +193,13 @@ struct Config {
     int    headlightColor   = 0;          // the headlight's colour (every bike's): 0 white, 1 amber, 2 rainbow
     bool   headlightEveryBike = true;     // a headlight on every bike around you too, not just yours (found
                                           // by their wheels: lobby_wheels.h)
+    bool   stadiumLights    = false;      // a track's light towers and stadium roof lights lit up (stadiumlights.h): a bright
+                                          // glow at each of its light flares, and their light on the ground, bikes and riders
+    double lightsGlow       = 1.0;        // 0..2 how bright the lights' glow is (postfx DrawLampGlow)
+    double lightsGlowSize   = 1.0;        // 0.25..3 how big it is
+    double lightsGround     = 1.0;        // 0..2 how strongly they light what's around them (postfx: the composite's StadiumLight)
+    double lightsReach      = 45.0;       // m: how far their light carries (half as bright this far from a lamp)
+    int    lightsColor      = 0;          // their colour: 0 the track's own (its flare pictures'), 1 warm, 2 cool white
     double ambientOcclusion = 0.5;        // 0..1
     double aoRadius         = 0.8;        // m
     double sunRays          = 0.35;       // 0..1

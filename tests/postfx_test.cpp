@@ -39,6 +39,8 @@
 //               still casts (stadium / stadiumswap: the same box is left out, as the stands' are);
 //               and a see-through puff before the tower whose depth writes come back by glPopAttrib,
 //               and after it a draw whose uniform makes the shader discard (a lobby's faded rider)
+//     cutout    night with the stadium lights (MXCAM_TEST_LAMPS): a cut-out person - a card clear round it,
+//               drawn with depth - standing 5 m ahead (the light on the ground behind it, not a dark box)
 //     headlight TimeOfDay=0 and the headlight: a lit pool ahead, the rest night
 //     headlightup / headlightdown  the same aimed 15 degrees up / 20 down: it reaches further / not as far
 //     tires     your bike rolling past on spinning wheels: a rut behind the rear one, mud on the tire
@@ -108,7 +110,7 @@ POINT TestWindowCorner()
     X(wglCreateContext) X(wglMakeCurrent) X(wglDeleteContext) X(wglGetProcAddress) X(glGetError) \
     X(glGetIntegerv) X(glIsEnabled) X(glEnable) X(glDisable) X(glViewport) X(glClearColor)       \
     X(glClear) X(glReadPixels) X(glPixelStorei) X(glFinish) X(glDrawElements) X(glBlendFunc)     \
-    X(glDepthMask) X(glPushAttrib) X(glPopAttrib)                                                 \
+    X(glDepthMask) X(glColorMask) X(glPushAttrib) X(glPopAttrib)                                                 \
     X(glGenTextures) X(glBindTexture) X(glTexImage2D) X(glTexParameteri) X(glGetTexParameterfv)  \
     X(glReadBuffer)
 
@@ -362,6 +364,8 @@ int main(int argc, char** argv)
         settings = base.replace(base.find("DirtDetail=0"), 12, "DirtDetail=1\nUltraGraphics=1");
     else if (mode == "night")
         settings = base.replace(base.find("TimeOfDay=-1"), 12, "TimeOfDay=0");
+    else if (mode == "cutout")  // night, the stadium lights on: a cut-out person (clear round it, drawn with depth)
+        settings = base.replace(base.find("TimeOfDay=-1"), 12, "TimeOfDay=0\nStadiumLights=1");
     else if (mode == "treeghost" || mode == "treestream" || mode == "treebatch" || mode == "hazesheet" || mode == "softhaze")  // a grey "trunk" drawn without depth on the dirt: no dirt, AO or shadow through it
         settings = base.replace(base.find("DirtDetail=0"), 12, "DirtDetail=1\nUltraGraphics=1")
                        .replace(base.find("Shadows=0") + 4, 9, "Shadows=1\nShadowMap=1");
@@ -1712,6 +1716,40 @@ int main(int argc, char** argv)
                 p_glBindTexture(GL_TEXTURE_2D, 0);
             p_glDepthMask(GL_TRUE);
         }
+        if (mode == "cutout") {
+            // A grey block drawn without depth first (it takes the see-through snapshot, as the game's first
+            // decal does), then a cut-out person: a 1 m picture standing 5 m ahead, clear all round its middle
+            // - drawn with its depth, leaving the colour as it was (blended away) - and the person in it, dark.
+            gl.UniformMatrix4fv(oProj, 1, GL_FALSE, projection);
+            gl.Uniform3fv(oLight, 1, sunEye);
+            const float grey[3] = { 0.42f, 0.4f, 0.38f };
+            gl.Uniform3fv(oColor, 1, grey);
+            gl.BindVertexArray(arrays[1]);
+            const float trunkModel[16] = { 0.3f, 0, 0, 0, 0, 0.3f, 0, 0, 0, 0, 0.3f, 0, -2.4f, 0.0f, -6.0f, 1 };
+            float at[16];
+            Mul(view, trunkModel, at);
+            gl.UniformMatrix4fv(oMv, 1, GL_FALSE, at);
+            p_glDepthMask(GL_FALSE);
+            p_glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, nullptr);
+            p_glDepthMask(GL_TRUE);
+            const float cardModel[16] = { 1.2f, 0, 0, 0, 0, 1.6f, 0, 0, 0, 0, 0.05f, 0, 0.6f, 0.0f, -5.0f, 1 };
+            Mul(view, cardModel, at);
+            gl.UniformMatrix4fv(oMv, 1, GL_FALSE, at);
+            const bool clear = !getenv("MXCAM_TEST_CUT_OPAQUE");  // (set: the card drawn white, to see where it is)
+            if (clear)
+                p_glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            const float white[3] = { 1, 1, 1 };
+            gl.Uniform3fv(oColor, 1, white);
+            p_glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, nullptr);
+            if (clear)
+                p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            const float dark[3] = { 0.08f, 0.08f, 0.1f };
+            gl.Uniform3fv(oColor, 1, dark);
+            const float personModel[16] = { 0.35f, 0, 0, 0, 0, 1.2f, 0, 0, 0, 0, 0.06f, 0, 1.0f, 0.0f, -5.02f, 1 };
+            Mul(view, personModel, at);
+            gl.UniformMatrix4fv(oMv, 1, GL_FALSE, at);
+            p_glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, nullptr);
+        }
         if (mode == "skyghost") {
             gl.UniformMatrix4fv(oProj, 1, GL_FALSE, projection);
             gl.Uniform3fv(oLight, 1, sunEye);
@@ -2068,7 +2106,8 @@ int main(int argc, char** argv)
         const bool timeOfDay = mode == "night" || mode == "rainnight" || mode == "headlight" || mode == "narrowbeam" || mode == "thirdperson" ||
                                mode == "headlightup" || mode == "headlightdown" || mode == "headlightamber" ||
                                mode == "headlightrainbow" || mode == "skyghost" || mode == "crowd" || mode == "crowdstream" || mode == "crowdtex" || mode == "crowdfar" ||
-                               mode == "fewfar";
+                               mode == "fewfar" || mode == "cutout" ||
+                               (getenv("MXCAM_TEST_GRAPHICS") && strstr(getenv("MXCAM_TEST_GRAPHICS"), "TimeOfDay=") != nullptr);
         printf("    lens flare %d %d %d, beside it %d %d %d\n", flarePixel.r, flarePixel.g, flarePixel.b, beside.r, beside.g, beside.b);
         if (timeOfDay)
             Check(Near(flarePixel, beside, 6), "the game's lens flare is hidden under a time of day of our own");

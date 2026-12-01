@@ -1876,6 +1876,25 @@ const RowDef kRows[] = {
     Toggle(kTabGraphics, nullptr,           "Hide game flare",      &Config::hideGameFlare)
         .Help("With a time of day set, hides the game's own lens flare: it stays where the game's "
               "sun is, so at night it would glare out of the dark sky."),
+    Toggle(kTabGraphics, nullptr,           "Stadium lights",       &Config::stadiumLights)
+        .Help("Lights up a track's light towers and stadium roof lights: each lamp glows bright, and lights the "
+              "track, the bikes and the riders around it. Only on tracks that have them (night tracks' light "
+              "poles, supercross stadiums' roofs - the lamps' glow pictures the track places), found when the "
+              "track loads; anywhere else it does nothing."),
+    Slider(kTabGraphics, nullptr,           "Light glow",           &Config::lightsGlow,       0.0,   2.0,   0.05,   100.0,  0, "%", "Off").Child()
+        .Help("How bright each lamp glows (and how much it blooms)."),
+    Slider(kTabGraphics, nullptr,           "Glow size",            &Config::lightsGlowSize,   0.25,  3.0,   0.05,   100.0,  0, "%").Child()
+        .Help("How big each lamp's glow is."),
+    Slider(kTabGraphics, nullptr,           "Light on the track",   &Config::lightsGround,     0.0,   2.0,   0.05,   100.0,  0, "%", "Off").Child()
+        .Help("How strongly the lights light the track, the bikes and the riders under them: bright pools under "
+              "each light tower, a stadium's floor lit from above. Off keeps only the glow."),
+    Slider(kTabGraphics, nullptr,           "Light reach",          &Config::lightsReach,      15.0,  200.0, 1.0,    1.0,    0, " m").Child()
+        .Help("How far the light carries from each lamp: shorter makes tighter pools of light with darker "
+              "ground between them, longer lights the whole track more evenly."),
+    Choice3(kTabGraphics, nullptr,          "Light color",          &Config::lightsColor, "TRACK", "WARM", "COOL").Child()
+        .Help("The lights' colour. TRACK: as the track made them (white, or red warning lights red). WARM: the "
+              "yellowish white of older floodlights. COOL: the blue-white of LED stadium lights. Coloured "
+              "lamps stay their own colour."),
     Slider(kTabGraphics, "HEADLIGHT",       "Headlight",            &Config::headlight,        0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
         .Help("A headlight on your bike's front plate that lights the track ahead when the time of "
               "day makes it dark. It turns with the bike, not your head."),
@@ -2985,11 +3004,15 @@ bool WeatherRowHidden(const RowDef& def, const Config& cfg)
                          def.number == &Config::snowTires;
     const bool autumnRow = def.number == &Config::leafAmount || def.number == &Config::leafFall ||
                            def.number == &Config::leafWind || def.number == &Config::leafRoost;
+    const bool lightsRow = def.number == &Config::lightsGlow || def.number == &Config::lightsGlowSize ||
+                           def.number == &Config::lightsGround || def.number == &Config::lightsReach ||
+                           def.option == &Config::lightsColor;
     // (The GoPro's "Mount out" only on a side mount.)
     if (def.number == &Config::sideOut && cfg.replayMount != 1 && cfg.replayMount != 2)
         return true;
     return (rainRow && cfg.weather != kWeatherRain) || (snowRow && cfg.weather != kWeatherSnow) ||
-           (autumnRow && cfg.weather != kWeatherAutumn) || (def.option == &Config::standingsSkin && !cfg.standings);
+           (autumnRow && cfg.weather != kWeatherAutumn) || (def.option == &Config::standingsSkin && !cfg.standings) ||
+           (lightsRow && !cfg.stadiumLights);
 }
 
 bool RowShown(int i)

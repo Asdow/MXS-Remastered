@@ -10,6 +10,7 @@
 #include "paths.h"
 #include "postfx.h"
 #include "replayfeed.h"
+#include "stadiumlights.h"
 #include "tilled.h"
 
 namespace mxcam {
@@ -32,8 +33,10 @@ void Handle(const std::string& text)
         Log("game log: the game reset or loaded a track: the tire marks start over");
         postfx::MarksNewTrack();
     }
-    if (text.find("] Loading terrain") != std::string::npos)
+    if (text.find("] Loading terrain") != std::string::npos) {
         tilled::NewTrack();  // (a rejoin on the same track keeps the rows learnt)
+        stadiumlights::NewTrack();
+    }
 }
 
 void Poll(double now)
