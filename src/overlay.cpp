@@ -2389,6 +2389,7 @@ std::atomic<HWND>      g_gameWindow{ nullptr };
 // ---- Sound mods (Config::soundPack*) ----------------------------------------------------------
 // A switch turned in the panel installs or removes its pack right away (see sound_packs.h).
 void SetStatus(const char* text, double now);
+void StartFlagsPlacing();  // (the racing flags turned on: placed first - RacingFlagsFrame)
 
 void UpdateSoundPacks(double now)
 {
@@ -2568,6 +2569,7 @@ double Seconds()
 std::atomic<bool> g_menuOpen{ false };  // read by the window procedure (the window's thread)
 extern std::atomic<int> g_timerHot[4];      // (the lap timer's, below)
 extern std::atomic<int> g_standingsHot[4];  // (the standings', below)
+extern std::atomic<int> g_flagsHot[4];      // (the racing flags', below)
 void SetTimerHot(float x, float y, float w, float h);
 std::atomic<int>  g_wheelDelta{ 0 };    // the mouse wheel while the menu is open (WHEEL_DELTA a notch)
 #ifdef _WIN32
@@ -2609,6 +2611,13 @@ LRESULT CALLBACK PanelWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
         const int x = static_cast<short>(LOWORD(lParam)), y = static_cast<short>(HIWORD(lParam));
         if (x >= g_timerHot[0].load() && y >= g_timerHot[1].load() && x < g_timerHot[0].load() + g_timerHot[2].load() &&
             y < g_timerHot[1].load() + g_timerHot[3].load())
+            return 0;
+    }
+    if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) && !g_menuOpen.load(std::memory_order_relaxed) &&
+        g_flagsHot[2].load() > 0) {
+        const int x = static_cast<short>(LOWORD(lParam)), y = static_cast<short>(HIWORD(lParam));
+        if (x >= g_flagsHot[0].load() && y >= g_flagsHot[1].load() && x < g_flagsHot[0].load() + g_flagsHot[2].load() &&
+            y < g_flagsHot[1].load() + g_flagsHot[3].load())
             return 0;
     }
     if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) && !g_menuOpen.load(std::memory_order_relaxed) &&
@@ -4203,6 +4212,10 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
                     SetFlag(flag, !flag);
                 if (def.flag == &Config::enabled)
                     camera::Reset();
+                if (def.flag == &Config::racingFlags && flag) {  // turned on: where they go, first
+                    StartFlagsPlacing();
+                    SetStatus("CLOSE THE MENU AND DRAG THE FLAGS WHERE YOU WANT THEM - CLICK THEIR PIN WHEN DONE", now);
+                }
                 if (def.flag == &Config::dabIndicator && flag) {  // turned on: is the game's Sticky Sit/Dab on?
                     g_panel.askSticky = true;
                     g_panel.askChoice = cfg.dabSticky == 2 ? 1 : 0;
@@ -5672,60 +5685,6 @@ void DabIndicatorFrame(HWND window)
     RestoreState(saved);
 }
 
-// ---- Racing flags (Config::racingFlags) -----------------------------------------------------------------
-// A card at the left edge of the screen, halfway down, for each flag a flagger is waving (RacingFlagsWaving):
-// yellow, white, checkered - the checkered on top, then the white, then the yellow.
-void BuildRacingFlags(int width, int height, unsigned flags)
-{
-    (void)width;
-    const float u = height / 1080.0f;
-    const float h = std::round(54 * u), w = std::round(h * 1.5f), gap = std::round(10 * u), edge = std::round(3 * u);
-    const float x = std::round(22 * u);
-    int count = 0;
-    for (unsigned bit : { kFlagCheckered, kFlagWhite, kFlagYellow })
-        count += (flags & bit) ? 1 : 0;
-    float y = std::round(height * 0.42f - (count * h + (count - 1) * gap) * 0.5f);
-    for (unsigned bit : { kFlagCheckered, kFlagWhite, kFlagYellow }) {
-        if (!(flags & bit))
-            continue;
-        Rect(x - edge, y - edge, w + 2 * edge, h + 2 * edge, Rgba(18, 18, 20, 0.95f));
-        if (bit == kFlagCheckered) {
-            constexpr int kAcross = 6, kDown = 4;
-            for (int j = 0; j < kDown; ++j)
-                for (int i = 0; i < kAcross; ++i) {
-                    const float x0 = std::round(x + w * i / kAcross), x1 = std::round(x + w * (i + 1) / kAcross);
-                    const float y0 = std::round(y + h * j / kDown), y1 = std::round(y + h * (j + 1) / kDown);
-                    Rect(x0, y0, x1 - x0, y1 - y0, (i + j) % 2 ? Rgba(16, 16, 18, 1.0f) : Rgba(245, 245, 245, 1.0f));
-                }
-        } else {
-            Rect(x, y, w, h, bit == kFlagWhite ? Rgba(245, 245, 245, 1.0f) : Rgba(252, 212, 0, 1.0f));
-        }
-        y += h + gap;
-    }
-}
-
-void RacingFlagsFrame(HWND window)
-{
-    const unsigned flags = RacingFlagsWaving();
-    if (!flags || !SceneOnScreen() || GameMenuOverScene())
-        return;
-    RECT client;
-    if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
-        return;
-    const int width = client.right, height = client.bottom;
-    const float scale = std::round(Clamp(std::fmin(height / 1080.0f, width / 1440.0f), 0.6f, 2.0f) * 20.0f) / 20.0f;  // (as the menu's)
-    SavedState saved;
-    SaveState(saved);
-    if (EnsureResources(scale)) {
-        g_batch.clear();
-        g_keepRanges.clear();
-        g_clips.clear();
-        BuildRacingFlags(width, height, flags);
-        DrawBatch(width, height);
-    }
-    RestoreState(saved);
-}
-
 // ---- Gamer tags (OverlayNameTags) ----------------------------------------------------------------
 struct TagVertex {
     float    x, y, z, u, v;
@@ -6248,6 +6207,198 @@ void MakerArrow(float x, float top, float height, uint32_t colour)
     const float uv = 4.0f / kAtlasSize;  // (the atlas's solid block)
     const Vertex a{ x, middle - half, uv, uv, colour }, b{ x + across, middle, uv, uv, colour }, c{ x, middle + half, uv, uv, colour };
     g_batch.insert(g_batch.end(), { a, b, c });
+}
+
+// ---- Racing flags (Config::racingFlags) -----------------------------------------------------------------
+// The card for the flag waved (RacingFlagsWaving): yellow, white or checkered. Moved, resized and pinned as
+// the lap timer is - all of them at once. With no flag up there's nothing to take hold of, so while the mouse
+// is moving a faint outline shows where it goes (FLAGS), to drag.
+LapTimerPlace g_flagsPlace;
+bool          g_flagsPlaceLoaded = false;
+bool          g_flagsPlacing = false;  // (just turned on: shown, to be dragged into place, till its pin is clicked)
+
+void StartFlagsPlacing()
+{
+    if (!g_flagsPlaceLoaded) {
+        g_flagsPlace = ReadFlagsPlace();
+        g_flagsPlaceLoaded = true;
+    }
+    g_flagsPlacing = true;
+    g_flagsPlace.pinned = false;
+    Log("racing flags: turned on - to be placed (dragged, then the pin clicked)");
+}
+TimerDrag     g_flagsDrag;
+KeyState      g_flagsMouse;
+std::atomic<int> g_flagsHot[4] = { 0, 0, 0, 0 };
+
+void BuildRacingFlag(float x, float y, float w, float h, float edge, unsigned bit)
+{
+    Rect(x - edge, y - edge, w + 2 * edge, h + 2 * edge, Rgba(18, 18, 20, 0.95f));
+    if (bit == kFlagCheckered) {
+        constexpr int kAcross = 6, kDown = 4;
+        for (int j = 0; j < kDown; ++j)
+            for (int i = 0; i < kAcross; ++i) {
+                const float x0 = std::round(x + w * i / kAcross), x1 = std::round(x + w * (i + 1) / kAcross);
+                const float y0 = std::round(y + h * j / kDown), y1 = std::round(y + h * (j + 1) / kDown);
+                Rect(x0, y0, x1 - x0, y1 - y0, (i + j) % 2 ? Rgba(16, 16, 18, 1.0f) : Rgba(245, 245, 245, 1.0f));
+            }
+    } else {
+        Rect(x, y, w, h, bit == kFlagWhite ? Rgba(245, 245, 245, 1.0f) : Rgba(252, 212, 0, 1.0f));
+    }
+}
+
+void RacingFlagsFrame(HWND window, double now)
+{
+    const unsigned flags = RacingFlagsWaving();
+    const auto NotHot = [] {
+        for (auto& v : g_flagsHot)
+            v = 0;
+    };
+    if (!GetConfig().racingFlags || !SceneOnScreen() || GameMenuOverScene()) {
+        NotHot();
+        g_flagsDrag = TimerDrag{};
+        return;
+    }
+    RECT client;
+    if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
+        return;
+    const int width = client.right, height = client.bottom;
+    if (!g_flagsPlaceLoaded) {
+        g_flagsPlace = ReadFlagsPlace();
+        g_flagsPlaceLoaded = true;
+    }
+    // Its place: the card (54 x 81 at 1080 high, times its size), its pin beside it.
+    const float ui = Clamp(height / 1080.0f, 0.6f, 2.0f);
+    float x = 0, y = 0, w = 0, h = 0, pin = 0, pinX = 0, pinY = 0, edge = 0;
+    const auto Lay = [&] {
+        const float u = height / 1080.0f * static_cast<float>(g_flagsPlace.size);
+        h = std::round(54 * u);
+        w = std::round(h * 1.5f);
+        edge = std::fmax(1.0f, std::round(3 * u));
+        pin = std::round(std::fmax(14.0f * ui, 20.0f * u));
+        const float maxX = std::fmax(0.0f, width - w - pin - 4.0f * ui), maxY = std::fmax(0.0f, height - h);
+        x = std::round(Clamp(static_cast<float>(g_flagsPlace.x) * width, 0.0f, maxX));
+        y = std::round(Clamp(static_cast<float>(g_flagsPlace.y) * height, 0.0f, maxY));
+        pinX = x + w + std::round(4.0f * ui);
+        pinY = y;
+    };
+    Lay();
+    // The mouse: dragging the card (or the outline), its corner to resize, the pin.
+    float mx = -1, my = -1;
+    const bool cursor = GameHasFocus() && GameCursorPos(mx, my) && mx >= 0 && my >= 0 && mx < width && my < height;
+    static float lastMx = -1, lastMy = -1;
+    static double movedAt = -1e9;
+    if (cursor && (mx != lastMx || my != lastMy)) {
+        movedAt = now;
+        lastMx = mx;
+        lastMy = my;
+    }
+    const bool busy0 = g_flagsDrag.dragging || g_flagsDrag.resizing;
+    const bool ghost = !flags && (g_flagsPlacing || busy0 || (cursor && now - movedAt < 3.0 && !HideGameOverlayNow(true)));  // (nothing up: where it goes)
+    const bool shown = flags || ghost;
+    const auto Inside = [&](float ax, float ay, float aw, float ah) { return cursor && mx >= ax && mx < ax + aw && my >= ay && my < ay + ah; };
+    const bool wasDown = g_flagsMouse.down;
+    PollKey(g_flagsMouse, VK_LBUTTON, false, now);
+    const bool down = g_flagsMouse.down, pressed = down && !wasDown, released = !down && wasDown;
+    const float grip = std::round(0.8f * pin);
+    if (shown) {
+        if (pressed && Inside(pinX, pinY, pin, pin)) {
+            g_flagsPlace.pinned = !g_flagsPlace.pinned;
+            WriteFlagsPlace(g_flagsPlace);
+            Log("racing flags: %s", g_flagsPlace.pinned ? "pinned" : "unpinned");
+            if (g_flagsPlace.pinned && g_flagsPlacing) {
+                g_flagsPlacing = false;
+                Log("racing flags: placed at %.3f %.3f (size %.2f)", g_flagsPlace.x, g_flagsPlace.y, g_flagsPlace.size);
+            }
+        } else if (pressed && !g_flagsPlace.pinned && Inside(x + w - grip, y + h - grip, grip, grip)) {
+            g_flagsDrag.resizing = true;
+            g_flagsDrag.grabFromLeft = std::fmax(8.0f, mx - x);
+            g_flagsDrag.startSize = static_cast<float>(g_flagsPlace.size);
+        } else if (pressed && !g_flagsPlace.pinned && Inside(x, y, w, h)) {
+            g_flagsDrag.dragging = true;
+            g_flagsDrag.grabX = mx - x;
+            g_flagsDrag.grabY = my - y;
+        }
+    }
+    if (down && cursor && g_flagsDrag.dragging) {
+        g_flagsPlace.x = Clamp((mx - g_flagsDrag.grabX) / width, 0.0f, 1.0f);
+        g_flagsPlace.y = Clamp((my - g_flagsDrag.grabY) / height, 0.0f, 1.0f);
+    } else if (down && cursor && g_flagsDrag.resizing) {
+        g_flagsPlace.size = Clamp(g_flagsDrag.startSize * std::fmax(8.0f, mx - x) / g_flagsDrag.grabFromLeft, 0.4f, 4.0f);
+    }
+    if (released || !down) {
+        if (g_flagsDrag.dragging || g_flagsDrag.resizing)
+            WriteFlagsPlace(g_flagsPlace);
+        g_flagsDrag = TimerDrag{};
+    }
+    Lay();
+    const bool busy = g_flagsDrag.dragging || g_flagsDrag.resizing;
+    const bool hover = shown && (busy || Inside(x, y, w, h) || Inside(pinX, pinY, pin, pin));
+    // (Its presses kept from the game: the card's area and its pin - pinned, the pin alone.)
+    if (!shown) {
+        NotHot();
+    } else {
+        g_flagsHot[0] = static_cast<int>(g_flagsPlace.pinned ? pinX : x);
+        g_flagsHot[1] = static_cast<int>(g_flagsPlace.pinned ? pinY : y);
+        g_flagsHot[2] = static_cast<int>(g_flagsPlace.pinned ? (hover ? pin : 0) : pinX + pin - x);
+        g_flagsHot[3] = static_cast<int>(g_flagsPlace.pinned ? pin : h);
+    }
+    if (!shown)
+        return;
+    const float scale = std::round(Clamp(std::fmin(height / 1080.0f, width / 1440.0f), 0.6f, 2.0f) * 20.0f) / 20.0f;  // (as the menu's)
+    SubclassWindow(window);
+    SavedState saved;
+    SaveState(saved);
+    if (EnsureResources(scale)) {
+        g_batch.clear();
+        g_keepRanges.clear();
+        g_clips.clear();
+        if (flags) {
+            for (unsigned bit : { kFlagCheckered, kFlagWhite, kFlagYellow })
+                if (flags & bit) {
+                    BuildRacingFlag(x, y, w, h, edge, bit);
+                    break;  // (one at a time: the newest)
+                }
+        } else {
+            // Where it goes: a faint card, FLAGS on it (being placed: DRAG ME, and what to do under it).
+            RoundedRect(x, y, w, h, std::round(0.08f * h), Rgba(12, 13, 17, g_flagsPlacing ? 0.7f : 0.45f));
+            const char* label = g_flagsPlacing ? "DRAG ME" : "FLAGS";
+            if (g_flagsPlacing) {
+                const char* hint = "Drag the flags where you want them, then click the pin";
+                const float hk = g_fonts[kFontSection].lineHeight > 0 ? std::round(15.0f * ui) / g_fonts[kFontSection].lineHeight : 1.0f;
+                const float hw = TextWidth(kFontSection, hint, 0) * hk, pad = std::round(6.0f * ui);
+                const float hx = std::round(Clamp(x, 0.0f, std::fmax(0.0f, width - hw - 2 * pad)));
+                const float hy = std::round(y + h + 8.0f * ui);
+                RoundedRect(hx, hy, hw + 2 * pad, std::round(15.0f * ui) + 2 * pad, std::round(4.0f * ui), Rgba(12, 13, 17, 0.8f));
+                TextScaled(kFontSection, hx + pad, hy + pad, hint, Rgba(255, 255, 255, 0.95f), hk);
+            }
+            const float k = g_fonts[kFontSection].lineHeight > 0 ? std::round(0.26f * h) / g_fonts[kFontSection].lineHeight : 1.0f;
+            const float tw = TextWidth(kFontSection, label, 0) * k;
+            TextScaled(kFontSection, std::round(x + (w - tw) * 0.5f), std::round(y + (h - 0.26f * h) * 0.5f), label,
+                       Rgba(255, 255, 255, 0.65f), k);
+        }
+        if (hover || ghost) {
+            const float t = std::fmax(1.0f, std::round(scale));
+            const uint32_t line = Rgba(255, 255, 255, hover ? 0.45f : 0.25f);
+            Rect(x, y, w, t, line);
+            Rect(x, y + h - t, w, t, line);
+            Rect(x, y, t, h, line);
+            Rect(x + w - t, y, t, h, line);
+            if (!g_flagsPlace.pinned) {  // (the resizing corner)
+                const float gx = x + w, gy = y + h;
+                for (int i = 1; i <= 3; ++i) {
+                    const float o = grip * (0.28f * i);
+                    Segment(gx - o, gy - std::round(2 * t), gx - std::round(2 * t), gy - o, std::fmax(1.2f, t), Rgba(255, 255, 255, 0.5f));
+                }
+            }
+            RoundedRect(pinX, pinY, pin, pin, std::round(0.2f * pin), Rgba(10, 12, 16, 0.72f));
+            const bool pinHot = Inside(pinX, pinY, pin, pin);
+            const uint32_t pinColor = g_flagsPlace.pinned ? Rgba(255, 196, 64, 1.0f) : (pinHot ? Rgba(255, 255, 255, 1.0f) : Rgba(200, 202, 210, 1.0f));
+            PinIcon(pinX, pinY, pin, g_flagsPlace.pinned, pinColor);
+        }
+        DrawBatch(width, height);
+    }
+    RestoreState(saved);
 }
 
 void StandingsFrame(HWND window, double now)
@@ -6955,7 +7106,7 @@ void OverlayFrame(HDC dc)
             g_openNotes = true;
         if (!((menuKey && focus) || testOpen || g_openNotes)) {
             DabIndicatorFrame(window);
-            RacingFlagsFrame(window);
+            RacingFlagsFrame(window, now);
             LapTimerFrame(window, now);
             StandingsFrame(window, now);
             StartupHintFrame(window, now);  // (which key opens the menu, for a few seconds after the start)

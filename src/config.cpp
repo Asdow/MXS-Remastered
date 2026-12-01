@@ -838,6 +838,14 @@ LapTimerPlace ReadStandingsPlace()
     return ReadPanelPlace(L"StandingsPlace", place);
 }
 void WriteStandingsPlace(const LapTimerPlace& place) { WritePanelPlace(L"StandingsPlace", place); }
+LapTimerPlace ReadFlagsPlace()
+{
+    LapTimerPlace place;  // (where it always was: by the left edge, a little above halfway down)
+    place.x = 0.0115;
+    place.y = 0.395;
+    return ReadPanelPlace(L"FlagsPlace", place);
+}
+void WriteFlagsPlace(const LapTimerPlace& place) { WritePanelPlace(L"FlagsPlace", place); }
 
 namespace {
 

@@ -323,6 +323,9 @@ void WriteLapTimerPlace(const LapTimerPlace& place);
 // The standings' panel (Config::standings), the same way.
 LapTimerPlace ReadStandingsPlace();
 void WriteStandingsPlace(const LapTimerPlace& place);
+// The racing flags' card (Config::racingFlags), the same way.
+LapTimerPlace ReadFlagsPlace();
+void WriteFlagsPlace(const LapTimerPlace& place);
 // Puts the camera and graphics tunables back to their defaults; keys and detection settings are untouched.
 void ResetTunables();
 
