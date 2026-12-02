@@ -294,6 +294,7 @@ struct Shared {
     std::atomic<bool>   watching{ false };     // not in the race read: a saved replay, or a race you came to watch
     std::atomic<bool>   savedReplay{ false };  // (of those: a saved replay)
     std::atomic<int>    ownSlot{ -1 };         // you in the race read (-1: not in it, or not known)
+    std::atomic<bool>   ownSure{ false };      // which rider you are is known (OwnSure)
     std::vector<std::array<float, 2>> down;    // riders down - crashed - in the race read: where (world x, z; under lock)
 };
 // (Never freed: the thread may still be going as the game closes.)
@@ -726,6 +727,7 @@ public:
         if (ownVotes_.size() != recording.riders.size()) {
             ownVotes_.assign(recording.riders.size(), 0.0);
             ownSlot_ = -1;
+            ownSeen_ = 0;
         }
         if (ownSlot_ < 0 && recording.own >= 0 && static_cast<size_t>(recording.own) < ownVotes_.size()) {
             ownSlot_ = recording.own;
@@ -735,14 +737,18 @@ public:
             v *= 0.995;
         // (Only in a race you're in: not in it, whoever yours is matched to is a rider you spectate or rode beside.)
         for (const auto& tk : taken)
-            if (recording.own >= 0 && own_[tk.first] && static_cast<size_t>(tk.second) < ownVotes_.size())
+            if (recording.own >= 0 && own_[tk.first] && static_cast<size_t>(tk.second) < ownVotes_.size()) {
                 ownVotes_[static_cast<size_t>(tk.second)] += 1.0;
+                if (tk.second == ownSlot_)
+                    ownSeen_ = std::min(ownSeen_ + 1, 1000);  // (yours drawn where that rider is: it's you)
+            }
         for (size_t s = 0; s < ownVotes_.size(); ++s)
             if (ownSlot_ < 0 ? ownVotes_[s] >= 10.0 : ownVotes_[s] > ownVotes_[static_cast<size_t>(ownSlot_)] + 20.0) {
                 if (ownSlot_ >= 0)
                     Log("gamer tags: you are %s in the recording (was %s)", recording.riders[s].name.c_str(),
                         recording.riders[static_cast<size_t>(ownSlot_)].name.c_str());
                 ownSlot_ = static_cast<int>(s);
+                ownSeen_ = 1000;  // (outvoted the rest: known)
             }
         // The skin each is drawn with, if nobody else has it: whose it is.
         for (const auto& t : taken) {
@@ -795,6 +801,9 @@ public:
     const std::unordered_map<unsigned, int>& Taken() const { return taken_; }
     // Which of the recording's riders is you (-1 not known).
     int OwnSlot() const { return ownSlot_ >= 0 ? ownSlot_ : recording.own; }
+    // Which rider you are is known: your drawn rider has been where that one is a while (or it outvoted the
+    // rest) - not only the recording's first word, a bot's in a race against bots.
+    bool OwnSure() const { return ownSlot_ >= 0 && ownSeen_ >= 30; }
 
     // F11's report: each rider drawn, and who in the recording was nearest it - at the same time, and at
     // whatever time puts them nearest (how far off the clock or the place is).
@@ -877,6 +886,7 @@ private:
     std::unordered_map<unsigned, SkinVotes>        votes_;  // by skin
     std::unordered_map<unsigned, unsigned>         skins_;  // by track
     std::unordered_map<unsigned, bool>             own_;
+    int                                            ownSeen_ = 0;  // frames yours was drawn where ownSlot_ is (OwnSure)
     std::vector<double>                            ownVotes_;  // by slot: how often the rider taken for yours was it (decaying)
     int                                            ownSlot_ = -1;
     static bool InSight(const std::deque<Seen>& path, double now) { return !path.empty() && now - path.back().t < 0.4; }
@@ -1080,6 +1090,7 @@ void Work()
         // (You: the matcher's vote - your drawn rider's - not the recording's first word, a bot's in a race
         // against bots. The standings highlight it too.)
         s.ownSlot = m.recording.Ready() && !source.replay && !s.watching ? m.OwnSlot() : -1;
+        s.ownSure = s.watching || source.replay || (s.ownSlot >= 0 && m.OwnSure());
         standings::SetOwn(s.ownSlot);
         if (file.IsOpen()) {
             const unsigned long long size = source.replay ? std::min(file.Size(), source.limit) : file.Size();
@@ -1267,6 +1278,7 @@ void RidersDown(std::vector<std::array<float, 2>>& out)
     s.lock.unlock();
 }
 int OwnSlot() { return TheShared().ownSlot.load(); }
+bool OwnSure() { return TheShared().ownSure.load(); }
 
 int SlotOf(int i)
 {

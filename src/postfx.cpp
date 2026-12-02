@@ -8764,7 +8764,10 @@ void PickFollowed(const std::vector<std::array<float, 3>>& riders)
     }
     const int pick = nearIndex >= 0 ? nearIndex : aimedIndex;
     const int slot = pick >= 0 ? gamertags::SlotOf(pick) : -1;
-    const bool other = gamertags::WatchingSavedReplay() || (slot >= 0 && slot != gamertags::OwnSlot());
+    // (Only once it's known which rider you are: at a race's start the recording's first word can be a bot's,
+    // and your own first person view was taken for that bot's - the GoPro mounts came on over your camera,
+    // your dirt went, and your bike was lost to another's.)
+    const bool other = gamertags::WatchingSavedReplay() || (gamertags::OwnSure() && slot >= 0 && slot != gamertags::OwnSlot());
     // (Let go only after half a second of not: your own bike passing right by the camera while you watch
     // someone else isn't the camera following you.)
     static double otherAt = -1e9;

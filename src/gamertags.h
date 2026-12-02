@@ -62,6 +62,9 @@ bool WatchingSavedReplay();
 // now (world x, z; game units). For the racing flags' yellow. Left as it was when the thread is busy.
 void RidersDown(std::vector<std::array<float, 2>>& out);
 int OwnSlot();
+// Which rider you are is known: watching (none of them is), or in the race with your drawn rider seen where
+// that rider is for a while - not only the recording's first word (a bot's, in a race against bots).
+bool OwnSure();
 
 // For tests: the recorded file's bytes as they're written, and the matching, without the thread.
 void TestStart(double worldSize);
