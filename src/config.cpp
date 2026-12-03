@@ -434,6 +434,7 @@ std::vector<TunableValue> Tunables(const Config& c)
         { L"Other",     L"RacingFlags",          c.racingFlags ? 1.0 : 0.0 },
         { L"Other",     L"Standings",            c.standings ? 1.0 : 0.0 },
         { L"Other",     L"StandingsSkin",        static_cast<double>(c.standingsSkin) },
+        { L"Other",     L"StandingsPages",       c.standingsPages ? 1.0 : 0.0 },
         { L"Other",     L"GamerTags",            c.gamerTags ? 1.0 : 0.0 },
         { L"Other",     L"GamerTagDistance",     c.gamerTagDistance },
         { L"Other",     L"GamerTagSize",         c.gamerTagSize },
@@ -688,6 +689,7 @@ void CopyTunables(const Config& from, Config& to)
     to.racingFlags          = from.racingFlags;
     to.standings            = from.standings;
     to.standingsSkin        = from.standingsSkin;
+    to.standingsPages       = from.standingsPages;
     to.gamerTags            = from.gamerTags;
     to.gamerTagDistance     = from.gamerTagDistance;
     to.gamerTagSize         = from.gamerTagSize;
@@ -1091,6 +1093,7 @@ Config ParseConfig(const Config& base)
     c.racingFlags      = ReadInt(L"Other", L"RacingFlags", c.racingFlags) != 0;
     c.standings        = ReadInt(L"Other", L"Standings", c.standings) != 0;
     c.standingsSkin    = Clamp(ReadInt(L"Other", L"StandingsSkin", c.standingsSkin), 0, 2);
+    c.standingsPages   = ReadInt(L"Other", L"StandingsPages", c.standingsPages) != 0;
     c.gamerTags        = ReadInt(L"Other", L"GamerTags", c.gamerTags) != 0;
     c.gamerTagDistance = Clamp(ReadDouble(L"Other", L"GamerTagDistance", c.gamerTagDistance), 10.0, 150.0);
     c.gamerTagSize     = Clamp(ReadDouble(L"Other", L"GamerTagSize", c.gamerTagSize), 0.5, 2.0);

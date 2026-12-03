@@ -1229,10 +1229,12 @@ struct GameMenuWatch {
     int  absent = 0;        // frames in a row its draws weren't seen, after they were
     int  unseenOpen = 0;    // frames open without its draws seen (once they're known)
     int  pageFrames = 0;    // frames in a row a learnt page was drawn (3 to open it by that alone)
+    bool firstWindow = false;  // the first window of frames since Esc opened it (its page shows at once)
     bool loggedOpen = false, loggedLearnt = false;
 };
 GameMenuWatch g_gameMenu;
 constexpr int      kMenuLearnFrames = 45;
+constexpr size_t   kMenuPageDraws = 6;  // (a page's draws at least)
 constexpr unsigned kHudRecentFrames = 600;  // ~10 s: a HUD draw that recent isn't the menu's
 
 unsigned long long FlatDrawKey(const DrawCall& draw)
@@ -1283,6 +1285,7 @@ void UpdateGameMenu()
         m.absent = m.unseenOpen = 0;
         m.candidates.clear();
         m.window = 0;
+        m.firstWindow = m.open;
         LogGameMenu(m.open ? "opened (Esc): the HUD and the menu are shown while it's open" : "closed (Esc): the HUD hidden again");
         if (m.open && !m.loggedOpen)
             m.loggedOpen = true;
@@ -1327,12 +1330,27 @@ void UpdateGameMenu()
             for (const auto& c : m.candidates)
                 if (c.second * 10 >= m.window * 8)
                     page.insert(c.first);
-            bool known = page.size() < 2;
+            // (A page is 6 draws at least: the game's are 10 to 21. Two once learnt in a replay - its own
+            // texts - hid the standings, lap timer and tags whenever they were on the screen.)
+            bool known = page.size() < kMenuPageDraws;
             for (const auto& old : m.pages) {
                 size_t shared = 0;
                 for (unsigned long long key : page)
                     shared += old.count(key);
                 known = known || shared * 10 >= page.size() * 8;
+            }
+            const bool first = m.firstWindow;
+            m.firstWindow = false;
+            if (first && !m.sawMenu && page.size() < kMenuPageDraws) {
+                // The menu shows the moment Esc opens it: nothing new on the screen over the first window
+                // after it, so that Esc was for something else (in a replay, its controls) and the menu
+                // isn't open - or whatever came up later (the replay's own texts) would be learnt as it.
+                m.open = false;
+                m.candidates.clear();
+                m.window = m.unseenOpen = 0;
+                LogGameMenu("isn't open after all (nothing of a menu came up after that Esc): the HUD hidden again");
+                m.frameDraws.clear();
+                return;
             }
             if (!known && m.pages.size() < 32) {
                 m.pages.push_back(page);

@@ -272,6 +272,28 @@ void LapTimes(const Data& d, double& lap, double& firstLap)
 
 // You in the race: as the gamer tags' matcher has it (your drawn rider - SetOwn), else the recording's word.
 std::atomic<int> g_ownOverride{ -1 };
+// A rider's best whole lap so far (after the first: a start isn't a lap - as the lap timer's best and
+// LapOf's), -1 none yet.
+double BestLap(const Data& d, const Rider& r)
+{
+    const size_t f = d.first.size(), l = d.lap.size();
+    if (f == 0 || l == 0 || d.dropAt < 0)
+        return -1.0;
+    const auto At = [&](size_t place) {
+        return place >= r.base && place - r.base < r.times.size() ? r.times[place - r.base] : -1.0;
+    };
+    const auto End = [&](int lap) { return f - 1 + static_cast<size_t>(lap - 1) * l; };
+    const size_t progress = r.Progress();
+    const int lap = progress < f ? 1 : 2 + static_cast<int>((progress - f) / l);
+    double best = -1.0;
+    for (int k = 2; k < lap; ++k) {
+        const double a = At(End(k - 1)), b = At(End(k));
+        if (a >= 0 && b >= 0 && (best < 0 || b - a < best))
+            best = b - a;
+    }
+    return best;
+}
+
 int OwnOf(const int recorded)
 {
     const int voted = g_ownOverride.load();
@@ -368,7 +390,7 @@ void MakeBoard(Data& d)
             b.toGo = std::max(0, d.laps - done);
         if (unsure)
             b.lap = 0;  // (taken up mid-race, laps not worked out yet: the board says RACE)
-        for (size_t k = 0; k < order.size() && k < 10; ++k) {
+        for (size_t k = 0; k < order.size() && k < 256; ++k) {  // (all of them: the board shows 10 at a time, Config::standingsPages)
             const int slot = order[k];
             const Rider& r = d.riders[static_cast<size_t>(slot)];
             Row row;
@@ -393,6 +415,7 @@ void MakeBoard(Data& d)
             if (slot == order[0])
                 row.gap = 0;
             row.finished = r.finishedAt >= 0;
+            row.best = BestLap(d, r);
             if (l > 0 && lp >= p + l)
                 row.lapsDown = static_cast<int>((lp - p) / l);
             b.rows.push_back(row);

@@ -48,6 +48,7 @@
 #include "standings.h"
 #include "standings_logo_png.h"
 #include "standings_logo_totm_png.h"
+#include "maker_logos_png.h"
 #include "oswald_ttf.h"
 #include "logo_png.h"
 #include "mathlib.h"
@@ -478,6 +479,11 @@ constexpr float kStandingsLogoHeight = 84.0f;  // (drawn up to 54 x the board's 
 DecodedImage g_standingsLogoTotmImage;
 AtlasImage   g_standingsLogoTotm;
 constexpr float kStandingsLogoTotmHeight = 84.0f;
+// The bike makers' logos (maker_logos_png.h: a 3 x 4 grid, each on a rounded box of its own colour), by
+// standings::Maker (1 KTM .. 12 Ducati), drawn beside a rider's number in the Top of the Moto skin.
+DecodedImage g_makerLogosImage;
+AtlasImage   g_makerLogo[13];
+constexpr float kMakerLogoHeight = 26.0f;  // (a box's height in the atlas: drawn 17 x the board's size, kept sharp bigger)
 
 void PlaceImage(const DecodedImage& img, std::vector<uint8_t>& atlas, int x, int y, int w, int h)
 {
@@ -935,6 +941,33 @@ bool BuildAtlas(GLuint texture, float scale)
             }
         }
     }
+    for (AtlasImage& logo : g_makerLogo)
+        logo = AtlasImage{};
+    {
+        int top = logoTop;
+        for (const AtlasImage* above : { &g_logo, &g_logoShine, &g_logoRedLit, &g_standingsLogo, &g_standingsLogoTotm })
+            if (above->valid)
+                top = std::max(top, static_cast<int>(std::lround(above->v1 * kAtlasSize)) + 2);
+        if (DecodePng(kMakerLogosPng, sizeof kMakerLogosPng, g_makerLogosImage) && g_makerLogosImage.w == 3 * 168 &&
+            g_makerLogosImage.h == 4 * 88) {
+            const double k = kMakerLogoHeight * scale / 80.0;  // (the grid shrunk so a box is that tall)
+            const int w = static_cast<int>(std::lround(g_makerLogosImage.w * k)), h = static_cast<int>(std::lround(g_makerLogosImage.h * k));
+            if (h > 8 && w + 2 <= kAtlasSize && top + h + 2 <= kAtlasSize) {
+                PlaceImage(g_makerLogosImage, rgba, 1, top, w, h);
+                for (int m = 1; m <= 12; ++m) {
+                    const int col = (m - 1) % 3, row = (m - 1) / 3;
+                    AtlasImage& logo = g_makerLogo[m];
+                    logo.valid = true;
+                    logo.w = static_cast<float>(160 * k);
+                    logo.h = static_cast<float>(80 * k);
+                    logo.u0 = static_cast<float>(1 + (col * 168 + 4) * k) / kAtlasSize;
+                    logo.u1 = static_cast<float>(1 + (col * 168 + 164) * k) / kAtlasSize;
+                    logo.v0 = static_cast<float>(top + (row * 88 + 4) * k) / kAtlasSize;
+                    logo.v1 = static_cast<float>(top + (row * 88 + 84) * k) / kAtlasSize;
+                }
+            }
+        }
+    }
 
     GLint alignment = 4, rowLength = 0, unpackBuffer = 0;
     g_gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
@@ -1300,7 +1333,8 @@ std::vector<ClipRange> g_clips;
 constexpr double kSweepEvery   = 6.0;  // s from one sweep to the next
 constexpr double kSweepLasts   = 1.3;  // s it takes to cross
 constexpr double kSweepFirstAt = 0.8;  // s after the menu opens
-void LogoSweep(float x, float y, double sinceOpen)
+// (scale: the logo drawn that much of its atlas size - the standings' credit draws it smaller.)
+void LogoSweep(float x, float y, double sinceOpen, float scale = 1.0f)
 {
     const AtlasImage& m = g_logoShine;
     // (For automated tests: held this far across, 0..1.)
@@ -1315,9 +1349,9 @@ void LogoSweep(float x, float y, double sinceOpen)
         return;
     double p = testAt >= 0 ? testAt : t / kSweepLasts;
     p = p * p * (3.0 - 2.0 * p);  // eased in and out
-    const float w = m.w, h = m.h;
+    const float w = m.w * scale, h = m.h * scale;
     // Only over the rows of "Remastered" (under "MXS"): the band sized to them.
-    const float top = y + g_logoShineY0, bottom = y + g_logoShineY1, rows = bottom - top;
+    const float top = y + g_logoShineY0 * scale, bottom = y + g_logoShineY1 * scale, rows = bottom - top;
     const float slant = rows * 0.75f;  // the band leans forward: its top ahead of its bottom
     const float half = rows * 1.15f;   // half its width, the soft edges included
     // From wholly left of "Remastered" to wholly right of it.
@@ -2102,7 +2136,7 @@ const RowDef kRows[] = {
               "move it, drag its corner to resize it, and click the pin beside it to pin it where it is "
               "(click again to unpin)."),
     Toggle(kTabGameplay, nullptr,          "Standings",                 &Config::standings)
-        .Help("The race's top ten, as on TV: each rider's place, number, name and how many seconds behind the "
+        .Help("The race's top ten, as on TV (Standings pages: everyone, 10 at a time): each rider's place, number, name and how many seconds behind the "
               "leader (at the last timing gate both have passed; a lapped rider shows the laps down), with the "
               "leader's lap. Counted by the mod from the track's own timing gates and the replay the game "
               "records while you play - so the game's Record Demo setting has to be on, and it starts once the "
@@ -2113,6 +2147,9 @@ const RowDef kRows[] = {
         .Help("How the standings look. DEFAULT: see-through, no logos - just the riders over the race. MONSTER "
               "SX: the Monster Energy Supercross broadcast's look, with its logo - for streaming races. TOP OF "
               "THE MOTO: black and red, the Top of the Moto Media logo over it."),
+    Toggle(kTabGameplay, nullptr,          "Standings pages",           &Config::standingsPages).Child()
+        .Help("With more than 10 riders, the standings swipe to the next 10 every 10 seconds (11-20, 21-30, ...), "
+              "then back to the first 10 and round again. Off: always the top 10."),
     Toggle(kTabGameplay, nullptr,          "Racing flags",              &Config::racingFlags)
         .Help("A yellow, white or checkered card at the left of the screen (the game shows only the blue flag): the "
               "white as the leader starts the last lap, the checkered as the leader finishes, the yellow while a rider "
@@ -3011,7 +3048,7 @@ bool WeatherRowHidden(const RowDef& def, const Config& cfg)
     if (def.number == &Config::sideOut && cfg.replayMount != 1 && cfg.replayMount != 2)
         return true;
     return (rainRow && cfg.weather != kWeatherRain) || (snowRow && cfg.weather != kWeatherSnow) ||
-           (autumnRow && cfg.weather != kWeatherAutumn) || (def.option == &Config::standingsSkin && !cfg.standings) ||
+           (autumnRow && cfg.weather != kWeatherAutumn) || ((def.option == &Config::standingsSkin || def.flag == &Config::standingsPages) && !cfg.standings) ||
            (lightsRow && !cfg.stadiumLights);
 }
 
@@ -6449,7 +6486,19 @@ void StandingsFrame(HWND window, double now)
         for (auto& v : g_standingsHot)
             v = 0;
     };
+    // (Logged when what it shows changes: why it's gone, or how many riders it has.)
+    static int lastState = -1;
+    const auto Note = [](int state, const char* text, int riders) {
+        if (state == lastState)
+            return;
+        lastState = state;
+        Log(riders >= 0 ? "standings: %s (%d riders)" : "standings: %s", text, riders);
+    };
     if (!GetConfig().standings || (hide && now - hiddenSince >= 0.25)) {
+        if (!GetConfig().standings)
+            Note(0, "off", -1);
+        else
+            Note(1, !SceneOnScreen() ? "hidden: the race isn't on the screen" : "hidden: a game menu is open", -1);
         NotHot();
         g_boardDrag = TimerDrag{};
         return;
@@ -6458,6 +6507,51 @@ void StandingsFrame(HWND window, double now)
     static standings::Board board;
     static unsigned version = 0;
     const bool have = standings::Current(board, version) && !board.rows.empty();
+    Note(have ? 3 : 2, have ? "shown" : "waiting for the race (no board)", have ? static_cast<int>(board.rows.size()) : -1);
+    // Places gained or lost (Top of the Moto's skin shows them: the row flashes green or red, and a green up
+    // / red down arrow with how many takes the maker arrow's place for a moment). By rider slot; added up
+    // while one is still showing. Not when riders came or went (everyone below would move) or most of the
+    // order changed at once (a new race, a replay rewound).
+    static int    lastPlace[256];
+    static double moveAt[256];
+    static int    moveBy[256];
+    static unsigned seenVersion = ~0u;
+    static size_t seenRiders = 0;
+    static const bool movesCleared = [] {
+        for (int s = 0; s < 256; ++s) {
+            lastPlace[s] = -1;
+            moveAt[s] = -100.0;
+            moveBy[s] = 0;
+        }
+        return true;
+    }();
+    (void)movesCleared;
+    if (!have) {
+        for (int& p : lastPlace)
+            p = -1;
+        seenRiders = 0;
+    } else if (version != seenVersion) {
+        seenVersion = version;
+        int changed = 0;
+        for (size_t k = 0; k < board.rows.size(); ++k) {
+            const int s = board.rows[k].slot;
+            changed += s >= 0 && s < 256 && lastPlace[s] >= 0 && lastPlace[s] != static_cast<int>(k);
+        }
+        const bool moves = board.rows.size() == seenRiders && changed * 2 <= static_cast<int>(board.rows.size());
+        for (size_t k = 0; k < board.rows.size(); ++k) {
+            const int s = board.rows[k].slot;
+            if (s < 0 || s >= 256)
+                continue;
+            const int was = lastPlace[s], place = static_cast<int>(k);
+            if (moves && was >= 0 && was != place) {
+                const int by = was - place;  // (up: more than 0)
+                moveBy[s] = now - moveAt[s] < 3.5 && (moveBy[s] > 0) == (by > 0) ? moveBy[s] + by : by;
+                moveAt[s] = now;
+            }
+            lastPlace[s] = place;
+        }
+        seenRiders = board.rows.size();
+    }
     RECT client;
     if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
         return;
@@ -6474,10 +6568,35 @@ void StandingsFrame(HWND window, double now)
         RestoreState(saved);
         return;
     }
-    const int rows = have ? static_cast<int>(board.rows.size()) : 1;
+    // 10 riders at a time. Standings pages on and more than 10: the next 10 swipe in from the right every
+    // 10 s (11-20, 21-30, ...), then the first 10 again, round and round.
+    constexpr int kPerPage = 10;
+    constexpr double kPageSeconds = 10.0, kSwipeSeconds = 0.45;
+    const int total = have ? static_cast<int>(board.rows.size()) : 0;
+    const int pages = GetConfig().standingsPages ? std::max(1, (total + kPerPage - 1) / kPerPage) : 1;
+    static int page = 0, lastPage = -1;
+    static double pageSince = -1.0;
+    if (pages <= 1 || pageSince < 0.0 || now < pageSince) {
+        page = 0;
+        lastPage = -1;
+        pageSince = now;
+    } else if (page >= pages) {  // (riders gone: back to the first)
+        lastPage = -1;
+        page = 0;
+        pageSince = now;
+    } else if (now - pageSince >= kPageSeconds) {
+        lastPage = page;
+        page = (page + 1) % pages;
+        pageSince = now;
+    }
+    const float swipeRaw = static_cast<float>(Clamp((now - pageSince) / kSwipeSeconds, 0.0, 1.0));
+    const float swipe = swipeRaw * swipeRaw * (3.0f - 2.0f * swipeRaw);  // (eased)
+    const bool swiping = lastPage >= 0 && lastPage != page && lastPage < pages && swipeRaw < 1.0f;
+    const int firstShown = page * kPerPage;
+    const int rows = have ? std::min(total, kPerPage) : 1;
     const int skin = GetConfig().standingsSkin;
     // (Title bar and column strip; Top of the Moto: its logo over those; the default: its title alone.)
-    const float headU = skin == 1 || skin == 2 ? 106.0f : 28.0f;  // (Monster and Top of the Moto: the logo big over the title)
+    const float headU = skin == 2 ? 109.0f : skin == 1 ? 106.0f : 28.0f;  // (Top of the Moto's column strip 3 taller)  // (Monster and Top of the Moto: the logo big over the title)
     const float ui = Clamp(height / 1080.0f, 0.6f, 2.0f);
     const auto Lay = [&](float& x, float& y, float& w, float& h, float& u, float& pin, float& pinX, float& pinY) {
         u = ui * static_cast<float>(g_boardPlace.size);
@@ -6552,11 +6671,18 @@ void StandingsFrame(HWND window, double now)
     floatClock = now;
     const float follow = static_cast<float>(1.0 - std::exp(-12.0 * floatDt));
     bool onBoard[256] = {};
+    static int floatPage = -1;
+    if (floatPage != page) {  // (a new page: its riders in their places straight away)
+        floatPage = page;
+        for (bool& k : floatKnown)
+            k = false;
+    }
     bool anyKnown = false;
     for (bool k : floatKnown)
         anyKnown = anyKnown || k;
-    for (int i = 0; have && i < rows; ++i) {
-        const int s = board.rows[static_cast<size_t>(i)].slot;
+    const int pageRows = have ? std::max(0, std::min(kPerPage, total - firstShown)) : 0;
+    for (int i = 0; i < pageRows; ++i) {
+        const int s = board.rows[static_cast<size_t>(firstShown + i)].slot;
         if (s < 0 || s >= 256)
             continue;
         onBoard[s] = true;
@@ -6570,6 +6696,42 @@ void StandingsFrame(HWND window, double now)
     }
     for (int s = 0; s < 256; ++s)
         floatKnown[s] = floatKnown[s] && onBoard[s];
+    // A page's rows, drawn by Rows(first, dx, floating) - while swiping, the old page out to the left and
+    // the new one in from the right, kept inside the rows' box.
+    // Motion blur while swiping: the page drawn a few times along its motion (a ~25 ms shutter), copy n at
+    // 1/n of its alpha - stacked that way they average out evenly. Only for the swipe's 0.45 s, just more
+    // quads in the same draw (no extra pass).
+    const float swipeSpeed = 6.0f * swipeRaw * (1.0f - swipeRaw) / static_cast<float>(kSwipeSeconds);  // (board widths a second)
+    const float blur = std::round(pw * swipeSpeed * 0.025f);
+    const auto Smeared = [&](const auto& Rows, int from, float dx, bool floating) {
+        const int copies = blur >= 2.0f ? 6 : 1;
+        for (int n = 0; n < copies; ++n) {
+            const float off = copies > 1 ? blur * (static_cast<float>(n) / (copies - 1) - 0.5f) : 0.0f;
+            const size_t begin = g_batch.size();
+            Rows(from, dx + std::round(off), floating);
+            if (n == 0)
+                continue;
+            for (size_t v = begin; v < g_batch.size(); ++v) {
+                uint32_t& c = g_batch[v].color;
+                const uint32_t a = static_cast<uint32_t>((c >> 24) / static_cast<float>(n + 1) + 0.5f);
+                c = (c & 0x00FFFFFFu) | a << 24;
+            }
+        }
+    };
+    const auto Paged = [&](float rowsY, float rowsH, const auto& Rows) {
+        const size_t clipBegin = g_batch.size();
+        if (swiping) {
+            Smeared(Rows, lastPage * kPerPage, -std::round(pw * swipe), false);
+            Smeared(Rows, firstShown, std::round(pw * (1.0f - swipe)), true);
+            g_clips.push_back({ clipBegin, g_batch.size(), px, rowsY, pw, rowsH });
+        } else {
+            Rows(firstShown, 0.0f, true);
+        }
+    };
+    const auto RowAt = [&](int k, int from, bool floating) {  // (a row's place on the board, floated)
+        const int s = board.rows[static_cast<size_t>(k)].slot;
+        return floating && s >= 0 && s < 256 ? floatAt[s] : static_cast<float>(k - from);
+    };
     // The default skin: see-through - the title, then the riders straight over the race, their text
     // shadowed to read on anything; yours on a yellow band.
     if (skin != 1 && skin != 2) {
@@ -6595,29 +6757,32 @@ void StandingsFrame(HWND window, double now)
         const float firstRowY = py + U(28);
         if (!have)
             Shadowed(kFontSection, px + U(8), std::round(firstRowY + (rowH - U(12)) * 0.5f), "WAITING FOR THE RACE", Rgba(220, 222, 228, 1.0f), U(12), 0.0f);
+        if (have) Paged(firstRowY, rowH * rows, [&](int from, float dx, bool floating) {
+        const int to = std::min(total, from + kPerPage);
+        const float bx = px + dx;
         // (The places stay put.)
-        for (int i = 0; have && i < rows; ++i) {
+        for (int k = from; k < to; ++k) {
             char place[8];
-            snprintf(place, sizeof place, "%d", i + 1);
-            const float ry = firstRowY + rowH * i;
-            Shadowed(kFontSection, px + U(22) - Width(kFontSection, place, textPx), std::round(ry + (rowH - textPx) * 0.5f), place, gold, textPx, 0.0f);
+            snprintf(place, sizeof place, "%d", k + 1);
+            const float ry = firstRowY + rowH * (k - from);
+            Shadowed(kFontSection, bx + U(22) - Width(kFontSection, place, textPx), std::round(ry + (rowH - textPx) * 0.5f), place, gold, textPx, 0.0f);
         }
-        for (int i = 0; have && i < rows; ++i) {
-            const standings::Row& r = board.rows[static_cast<size_t>(i)];
-            const float slotAt = r.slot >= 0 && r.slot < 256 ? floatAt[r.slot] : static_cast<float>(i);
-            const float ry = std::round(firstRowY + rowH * slotAt);
+        for (int k = from; k < to; ++k) {
+            const int i = k;  // (its place in the race: the leader shows no gap)
+            const standings::Row& r = board.rows[static_cast<size_t>(k)];
+            const float ry = std::round(firstRowY + rowH * RowAt(k, from, floating));
             const float mid = ry + rowH * 0.5f;
             if (r.you)
-                Rect(px, ry + U(1), pw, rowH - U(2), Rgba(255, 200, 40, 0.55f));
+                Rect(bx, ry + U(1), pw, rowH - U(2), Rgba(255, 200, 40, 0.55f));
             // The number on a light tag, then its bike maker's arrow.
-            const float tagX = px + U(30), tagW = U(34), tagH = U(18);
+            const float tagX = bx + U(30), tagW = U(34), tagH = U(18);
             const float tagY = std::round(mid - tagH * 0.5f);
             Rect(tagX, tagY, tagW, tagH, Rgba(236, 236, 240, 0.95f));
             const char* number = r.number.empty() ? "-" : r.number.c_str();
             {
-                const float k = g_fonts[kFontSection].lineHeight > 0 ? numPx / g_fonts[kFontSection].lineHeight : 1.0f;
+                const float ks = g_fonts[kFontSection].lineHeight > 0 ? numPx / g_fonts[kFontSection].lineHeight : 1.0f;
                 TextSlanted(kFontSection, std::round(tagX + (tagW - Width(kFontSection, number, numPx)) * 0.5f), std::round(mid - numPx * 0.5f), number,
-                            Rgba(24, 24, 30, 1.0f), k, 0.15f);
+                            Rgba(24, 24, 30, 1.0f), ks, 0.15f);
             }
             MakerArrow(tagX + tagW + U(3), tagY, tagH, MakerColour(r.maker));
             char gap[24] = "";
@@ -6627,9 +6792,9 @@ void StandingsFrame(HWND window, double now)
                 snprintf(gap, sizeof gap, "-%.3f", r.gap);
             const float gapW = Width(kFontSection, gap, textPx);
             if (gap[0])
-                Shadowed(kFontSection, px + pw - U(8) - gapW, std::round(mid - textPx * 0.5f), gap, white, textPx, 0.0f);
+                Shadowed(kFontSection, bx + pw - U(8) - gapW, std::round(mid - textPx * 0.5f), gap, white, textPx, 0.0f);
             std::string name = r.name.empty() ? std::string("Rider") : r.name;
-            const float nameX = tagX + tagW + U(14), room = px + pw - U(14) - std::fmax(gapW, U(56)) - nameX;
+            const float nameX = tagX + tagW + U(14), room = bx + pw - U(14) - std::fmax(gapW, U(56)) - nameX;
             if (Width(kFontSection, name.c_str(), textPx) > room) {
                 while (name.size() > 1 && Width(kFontSection, (name + "..").c_str(), textPx) > room)
                     name.pop_back();
@@ -6637,35 +6802,81 @@ void StandingsFrame(HWND window, double now)
             }
             Shadowed(kFontSection, nameX, std::round(mid - textPx * 0.5f), name.c_str(), white, textPx, 0.0f);
         }
+        });
     } else if (skin == 2) {
         // Top of the Moto Media: black, its logo centred over the board, its red and white.
         const uint32_t card = Rgba(4, 4, 4, 0.95f), barBack = Rgba(14, 14, 14, 0.96f);
         const uint32_t rowA = Rgba(16, 16, 16, 0.95f), rowB = Rgba(9, 9, 9, 0.95f), divider = Rgba(74, 26, 26, 0.9f);
         const uint32_t white = Rgba(255, 255, 255, 1.0f), grey = Rgba(150, 150, 150, 1.0f);
-        const uint32_t red = Rgba(232, 20, 20, 1.0f), redText = Rgba(255, 46, 40, 1.0f), yours = Rgba(232, 20, 20, 0.26f);
+        const uint32_t red = Rgba(232, 20, 20, 1.0f), redText = Rgba(255, 46, 40, 1.0f);
+        const uint32_t yours = Rgba(255, 200, 40, 0.26f), yoursBar = Rgba(255, 200, 40, 1.0f);  // (yellow: the user)
         RoundedRect(px, py, pw, ph, U(4), card);
         const float logoH = U(62);
-        if (g_standingsLogoTotm.valid) {
+        // Every 40 s: Top of the Moto's logo for 30 s, then "LIVE TIMING BY" over this mod's logo for 10 s,
+        // crossfaded (0.6 s).
+        static double creditClock = -1.0;
+        if (creditClock < 0.0 || now < creditClock)
+            creditClock = now;
+        const double cycle = std::fmod(now - creditClock, 40.0);
+        const float creditIn = static_cast<float>(Clamp((cycle - 30.0) / 0.6, 0.0, 1.0) * Clamp((40.0 - cycle) / 0.6, 0.0, 1.0));
+        const float credit = creditIn * creditIn * (3.0f - 2.0f * creditIn);
+        if (g_standingsLogoTotm.valid && credit < 1.0f) {
             const float lh = U(54), lw = std::round(lh * g_standingsLogoTotm.w / g_standingsLogoTotm.h);
             const float lx = std::round(px + (pw - lw) * 0.5f), ly = std::round(py + (logoH - lh) * 0.5f);
-            Quad(lx, ly, lx + lw, ly + lh, g_standingsLogoTotm.u0, g_standingsLogoTotm.v0, g_standingsLogoTotm.u1, g_standingsLogoTotm.v1, White(1.0f));
+            Quad(lx, ly, lx + lw, ly + lh, g_standingsLogoTotm.u0, g_standingsLogoTotm.v0, g_standingsLogoTotm.u1, g_standingsLogoTotm.v1, White(1.0f - credit));
         }
-        // Under it: STANDINGS, and the leader's lap on the right in red.
+        if (g_logo.valid && credit > 0.0f) {
+            // (The logo in its own red, whatever the menu's colours are set to.)
+            const float textPx = U(15), gapPx = U(3), lh = U(40);
+            const float k = lh / g_logo.h, lw = std::round(g_logo.w * k);
+            const float top = std::round(py + (logoH - textPx - gapPx - lh) * 0.5f);
+            const char* line = "LIVE TIMING BY";
+            Draw(kFontBoard, std::round(px + (pw - Wide(kFontBoard, line, textPx)) * 0.5f), top, line, Rgba(255, 255, 255, credit), textPx);
+            const float lx = std::round(px + (pw - lw) * 0.5f), ly = top + textPx + gapPx;
+            const Config plain;
+            const auto Part = [&](const AtlasImage& m, uint32_t color) {
+                if (m.valid)
+                    Quad(lx, ly, lx + std::round(m.w * k), ly + std::round(m.h * k), m.u0, m.v0, m.u1, m.v1, color);
+            };
+            Part(g_logo, White(credit));
+            Part(g_logoRedAll, RgbaOfHex(plain.menuDark, credit));
+            Part(g_logoRedLit, RgbaOfHex(plain.menuColor, credit));
+            // The menu's own light sweep across "Remastered", once, 2 s after the credit has faded in.
+            const double sweepAt = cycle - 32.6;
+            if (sweepAt >= 0.0 && sweepAt < kSweepLasts)
+                LogoSweep(lx, ly, kSweepFirstAt + sweepAt, k);
+        }
+        // Under it: the race's clock and laps.
         const float barY = py + logoH, barH = U(26);
         Rect(px, barY, pw, barH, barBack);
         // (The race: its timer from the gate dropping - its time left counting down, or a race of laps
         // its lap and time - then the laps to go and FINISHED; before the gate, how long it is.)
         char lapText[32];
         standings::StatusText(board, lapText, sizeof lapText);
-        const float titlePx = U(19), lapPx = U(15);
-        Draw(kFontBoard, px + U(12), std::round(barY + (barH - titlePx) * 0.5f), "Standings", white, titlePx);
-        Draw(kFontBoard, px + pw - U(12) - Wide(kFontBoard, lapText, lapPx), std::round(barY + (barH - lapPx) * 0.5f), lapText, redText, lapPx);
-        // The columns, under a red rule.
-        const float stripY = barY + barH, stripH = U(18), smallPx = U(13), rule = std::fmax(1.0f, U(2));
+        // ("Live:" and the race's clock and laps beside it, in red - the user.)
+        // (The same size and line as "Live:": the user.)
+        const float titlePx = U(19), titleTop = std::round(barY + (barH - titlePx) * 0.5f);
+        // (In capitals: "Live:" was the same size and line already, but its small letters looked smaller.)
+        Draw(kFontBoard, px + U(12), titleTop, "LIVE:", white, titlePx);
+        Draw(kFontBoard, px + U(12) + Wide(kFontBoard, "LIVE:", titlePx) + U(7), titleTop, lapText, redText, titlePx);
+        // The columns, under a red rule. The right one: INTERVAL (behind the leader) for 45 s, then everyone's
+        // BEST LAP for 15 s, crossfaded (0.4 s).
+        static double columnClock = -1.0;
+        if (columnClock < 0.0 || now < columnClock)
+            columnClock = now;
+        const double columnAt = std::fmod(now - columnClock, 60.0);
+        const float bestIn = static_cast<float>(Clamp((columnAt - 45.0) / 0.4, 0.0, 1.0) * Clamp((60.0 - columnAt) / 0.4, 0.0, 1.0));
+        const float intervalIn = 1.0f - bestIn;
+        const float stripY = barY + barH, stripH = U(21), smallPx = U(15), rule = std::fmax(1.0f, U(2));  // (bigger: the user)
         Rect(px, stripY, pw, rule, red);
         const float stripText = std::round(stripY + U(1) + (stripH - smallPx) * 0.5f);
-        Draw(kFontBoard, px + U(12), stripText, "BEHIND LEADER", white, smallPx);
-        Draw(kFontBoard, px + pw - U(12) - Wide(kFontBoard, "SEC", smallPx), stripText, "SEC", white, smallPx);
+        if (intervalIn > 0.0f)
+            Draw(kFontBoard, px + U(12), stripText, "BEHIND LEADER", White(intervalIn), smallPx);
+        // (Its name up in the bar, at the right, as big as LIVE: - the user.)
+        if (intervalIn > 0.0f)
+            Draw(kFontBoard, px + pw - U(12) - Wide(kFontBoard, "INTERVAL", titlePx), titleTop, "INTERVAL", White(intervalIn), titlePx);
+        if (bestIn > 0.0f)
+            Draw(kFontBoard, px + pw - U(12) - Wide(kFontBoard, "BEST LAP", titlePx), titleTop, "BEST LAP", White(bestIn), titlePx);
         // The rows.
         const float rowH = U(23), textPx = U(18), numPx = U(15);
         const float firstRowY = stripY + stripH;
@@ -6678,39 +6889,108 @@ void StandingsFrame(HWND window, double now)
             Rect(px, ry, pw, rowH, i % 2 ? rowB : rowA);
             if (i > 0)
                 Rect(px + U(8), ry, pw - U(16), std::fmax(1.0f, U(1)), divider);
-            char place[8];
-            snprintf(place, sizeof place, "%d.", i + 1);
-            Draw(kFontBoard, px + U(30) - Wide(kFontBoard, place, textPx), std::round(ry + rowH * 0.5f - textPx * 0.5f), place, white, textPx);
         }
-        for (int i = 0; have && i < rows; ++i) {
-            const standings::Row& r = board.rows[static_cast<size_t>(i)];
-            const float slotAt = r.slot >= 0 && r.slot < 256 ? floatAt[r.slot] : static_cast<float>(i);
-            const float ry = std::round(firstRowY + rowH * slotAt);
+        if (have) Paged(firstRowY, rowH * rows, [&](int from, float dx, bool floating) {
+        const int to = std::min(total, from + kPerPage);
+        const float bx = px + dx;
+        for (int k = from; k < to; ++k) {
+            const float ry = firstRowY + rowH * (k - from);
+            char place[8];
+            snprintf(place, sizeof place, "%d.", k + 1);
+            Draw(kFontBoard, bx + U(30) - Wide(kFontBoard, place, textPx), std::round(ry + rowH * 0.5f - textPx * 0.5f), place, white, textPx);
+        }
+        for (int k = from; k < to; ++k) {
+            const int i = k;  // (its place in the race: the leader shows no gap)
+            const standings::Row& r = board.rows[static_cast<size_t>(k)];
+            const float ry = std::round(firstRowY + rowH * RowAt(k, from, floating));
             if (r.you) {
-                Rect(px, ry, pw, rowH, yours);
-                Rect(px, ry, U(3), rowH, red);
+                Rect(bx, ry, pw, rowH, yours);
+                Rect(bx, ry, U(3), rowH, yoursBar);
+            }
+            // A place gained or lost: the row fills green or red from the left (0.3 s, a bright edge in
+            // front), then fades away (1.7 s).
+            const bool moved = r.slot >= 0 && r.slot < 256 && moveBy[r.slot] != 0;
+            const float since = moved ? static_cast<float>(now - moveAt[r.slot]) : 100.0f;
+            const bool up = moved && moveBy[r.slot] > 0;
+            const int mr = up ? 40 : 230, mg = up ? 200 : 32, mb = up ? 80 : 32;
+            if (since < 2.0f) {
+                const float grow = Clamp(since / 0.3f, 0.0f, 1.0f), eased = grow * grow * (3.0f - 2.0f * grow);
+                const float fill = since < 0.3f ? 0.5f : 0.5f * (1.0f - (since - 0.3f) / 1.7f);
+                const float reach = std::round(pw * eased);
+                Rect(bx, ry, reach, rowH, Rgba(mr, mg, mb, fill));
+                if (grow < 1.0f) {
+                    const float glow = U(18);
+                    ShadedQuad(bx + reach - glow, ry, bx + reach, ry + rowH, Rgba(mr, mg, mb, 0.0f), Rgba(255, 255, 255, 0.7f),
+                               Rgba(255, 255, 255, 0.7f), Rgba(mr, mg, mb, 0.0f));
+                }
             }
             const float mid = ry + rowH * 0.5f;
-            // The number on a red tag edged in white (the logo's lettering), then its bike maker's arrow.
-            const float tagX = px + U(36), tagW = U(30), tagH = U(17), edge = std::fmax(1.0f, U(1));
+            // The number in black on a white tag, a strip down its left edge in its bike maker's colour (the
+            // user's broadcast picture), then the maker's logo - for 3 s after a move, a green up / red down
+            // arrow with how many places instead, faded back.
+            const float tagX = bx + U(36), tagW = U(30), tagH = U(17), strip = std::fmax(2.0f, U(4));
             const float tagY = std::round(mid - tagH * 0.5f);
-            RoundedRect(tagX, tagY, tagW, tagH, U(2), white);
-            RoundedRect(tagX + edge, tagY + edge, tagW - 2 * edge, tagH - 2 * edge, std::fmax(0.0f, U(2) - edge), red);
-            MakerArrow(tagX + tagW + U(2), tagY, tagH, MakerColour(r.maker));
+            RoundedRect(tagX, tagY, tagW, tagH, U(2), MakerColour(r.maker));
+            RoundedRect(tagX + strip, tagY, tagW - strip, tagH, U(2), white);
+            Rect(tagX + strip, tagY, U(2), tagH, white);  // (the white square against the strip)
+            const float badge = since < 0.15f ? since / 0.15f : since < 3.0f ? 1.0f : Clamp(1.0f - (since - 3.0f) / 0.5f, 0.0f, 1.0f);
+            // (The maker's logo on its box, 2:1 as the boxes are drawn; not known: its arrow.)
+            const float badgeW = U(34), badgeX = tagX + tagW + U(3);
+            if (badge < 1.0f) {
+                const AtlasImage* logo = r.maker >= 1 && r.maker <= 12 && g_makerLogo[r.maker].valid ? &g_makerLogo[r.maker] : nullptr;
+                if (logo) {
+                    Quad(badgeX, tagY, badgeX + badgeW, tagY + tagH, logo->u0, logo->v0, logo->u1, logo->v1, White(1.0f - badge));
+                } else {
+                    const uint32_t maker = MakerColour(r.maker);
+                    const uint32_t makerAlpha = static_cast<uint32_t>((maker >> 24) * (1.0f - badge) + 0.5f);
+                    MakerArrow(tagX + tagW + U(2), tagY, tagH, (maker & 0x00FFFFFFu) | makerAlpha << 24);
+                }
+            }
+            if (badge > 0.0f) {
+                // (Fading away, it slides off to the right.)
+                const float out = since >= 3.0f ? 1.0f - badge : 0.0f;
+                const float slideX = std::round(badgeX + U(24) * out * out);
+                RoundedRect(slideX, tagY, badgeW, tagH, U(2), Rgba(mr, mg, mb, badge));
+                const float ax = slideX + U(4), aw = U(9), ah = U(7), ay = std::round(mid - ah * 0.5f), uv = 4.0f / kAtlasSize;
+                const uint32_t arrow = White(badge);
+                const Vertex tip{ ax + aw * 0.5f, up ? ay : ay + ah, uv, uv, arrow };
+                const Vertex left{ ax, up ? ay + ah : ay, uv, uv, arrow }, right{ ax + aw, up ? ay + ah : ay, uv, uv, arrow };
+                g_batch.insert(g_batch.end(), { tip, left, right });
+                char by[8];
+                snprintf(by, sizeof by, "%d", std::abs(moveBy[r.slot]));
+                const float byPx = U(14);
+                Draw(kFontBoard, std::round(slideX + U(15) + (badgeW - U(17) - Wide(kFontBoard, by, byPx)) * 0.5f), std::round(mid - byPx * 0.5f), by, White(badge), byPx);
+            }
+            const float nameShift = badgeW + U(6) - U(11);  // (the name after the logo's box)
             const char* number = r.number.empty() ? "-" : r.number.c_str();
-            Draw(kFontBoard, std::round(tagX + (tagW - Wide(kFontBoard, number, numPx)) * 0.5f), std::round(mid - numPx * 0.5f), number, white, numPx);
+            Draw(kFontBoard, std::round(tagX + strip + (tagW - strip - Wide(kFontBoard, number, numPx)) * 0.5f), std::round(mid - numPx * 0.5f), number,
+                 Rgba(10, 10, 10, 1.0f), numPx);
             char gap[24] = "";
             if (i > 0 && r.lapsDown > 0)
                 snprintf(gap, sizeof gap, "-%d LAP%s", r.lapsDown, r.lapsDown > 1 ? "S" : "");
             else if (i > 0 && r.gap >= 0)  // (not known yet: no gap shown)
                 snprintf(gap, sizeof gap, "-%.3f", r.gap);
-            const float gapW = Wide(kFontBoard, gap, textPx);
-            if (gap[0])
-                Draw(kFontBoard, px + pw - U(10) - gapW, std::round(mid - textPx * 0.5f), gap, white, textPx);
+            if (i == 0)
+                snprintf(gap, sizeof gap, "LEADER");  // (the leader's: no gap)
+            // Or its best lap (1:02.345 / 58.123; none yet: -), crossfaded with the gap.
+            char lapBest[24] = "-";
+            if (r.best > 0) {
+                const int whole = static_cast<int>(r.best / 60.0);
+                if (whole > 0)
+                    snprintf(lapBest, sizeof lapBest, "%d:%06.3f", whole, r.best - whole * 60.0);
+                else
+                    snprintf(lapBest, sizeof lapBest, "%.3f", r.best);
+            }
+            const float gapW = std::fmax(intervalIn > 0.0f ? Wide(kFontBoard, gap, textPx) : 0.0f, bestIn > 0.0f ? Wide(kFontBoard, lapBest, textPx) : 0.0f);
+            if (gap[0] && intervalIn > 0.0f)
+                Draw(kFontBoard, bx + pw - U(10) - Wide(kFontBoard, gap, textPx), std::round(mid - textPx * 0.5f), gap,
+                     i == 0 ? Rgba(255, 200, 40, intervalIn) : White(intervalIn), textPx);  // (LEADER in yellow)
+            if (bestIn > 0.0f)
+                Draw(kFontBoard, bx + pw - U(10) - Wide(kFontBoard, lapBest, textPx), std::round(mid - textPx * 0.5f), lapBest, White(bestIn), textPx);
             std::string name = r.name.empty() ? std::string("RIDER") : r.name;
             for (char& c : name)
                 c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-            const float nameX = tagX + tagW + U(11), room = px + pw - U(16) - std::fmax(gapW, U(56)) - nameX;
+            const float nameX = tagX + tagW + U(11) + nameShift, room = bx + pw - U(16) - std::fmax(gapW, U(56)) - nameX;
             if (Wide(kFontBoard, name.c_str(), textPx) > room) {
                 while (name.size() > 1 && Wide(kFontBoard, (name + "..").c_str(), textPx) > room)
                     name.pop_back();
@@ -6718,6 +6998,7 @@ void StandingsFrame(HWND window, double now)
             }
             Draw(kFontBoard, nameX, std::round(mid - textPx * 0.5f), name.c_str(), white, textPx);
         }
+        });
     } else {
     // The Monster Energy Supercross look: a charcoal card, Supercross blue, Monster green for you.
     const uint32_t card = Rgba(20, 20, 22, 0.94f), stripBack = Rgba(12, 12, 14, 0.96f);
@@ -6763,22 +7044,28 @@ void StandingsFrame(HWND window, double now)
         Rect(px, ry, pw, rowH, i % 2 ? rowB : rowA);
         if (i > 0)
             Rect(px + U(8), ry, pw - U(16), std::fmax(1.0f, U(1)), divider);
-        char place[8];
-        snprintf(place, sizeof place, "%d.", i + 1);
-        Draw(kFontBoard, px + U(30) - Wide(kFontBoard, place, textPx), std::round(ry + rowH * 0.5f - textPx * 0.5f), place, white, textPx);
     }
-    for (int i = 0; have && i < rows; ++i) {
-        const standings::Row& r = board.rows[static_cast<size_t>(i)];
-        const float slotAt = r.slot >= 0 && r.slot < 256 ? floatAt[r.slot] : static_cast<float>(i);
-        const float ry = std::round(firstRowY + rowH * slotAt);
+    if (have) Paged(firstRowY, rowH * rows, [&](int from, float dx, bool floating) {
+    const int to = std::min(total, from + kPerPage);
+    const float bx = px + dx;
+    for (int k = from; k < to; ++k) {
+        const float ry = firstRowY + rowH * (k - from);
+        char place[8];
+        snprintf(place, sizeof place, "%d.", k + 1);
+        Draw(kFontBoard, bx + U(30) - Wide(kFontBoard, place, textPx), std::round(ry + rowH * 0.5f - textPx * 0.5f), place, white, textPx);
+    }
+    for (int k = from; k < to; ++k) {
+        const int i = k;  // (its place in the race: the leader shows no gap)
+        const standings::Row& r = board.rows[static_cast<size_t>(k)];
+        const float ry = std::round(firstRowY + rowH * RowAt(k, from, floating));
         if (r.you) {
-            Rect(px, ry, pw, rowH, yours);
-            Rect(px, ry, U(3), rowH, green);
+            Rect(bx, ry, pw, rowH, yours);
+            Rect(bx, ry, U(3), rowH, green);
         }
         const float mid = ry + rowH * 0.5f;
         // The number (white) on a grey tag, then an arrow in its bike maker's colour. (Was blue: the user
         // wanted dark/medium grey.)
-        const float tagX = px + U(36), tagW = U(36), tagH = U(20);  // (bigger, for the bigger number)
+        const float tagX = bx + U(36), tagW = U(36), tagH = U(20);  // (bigger, for the bigger number)
         const float tagY = std::round(mid - tagH * 0.5f);
         RoundedRect(tagX, tagY, tagW, tagH, U(2), Rgba(78, 80, 88, 1.0f));
         MakerArrow(tagX + tagW + U(2), tagY, tagH, MakerColour(r.maker));
@@ -6792,11 +7079,11 @@ void StandingsFrame(HWND window, double now)
             snprintf(gap, sizeof gap, "-%.3f", r.gap);
         const float gapW = Wide(kFontBoard, gap, textPx);
         if (gap[0])
-            Draw(kFontBoard, px + pw - U(10) - gapW, std::round(mid - textPx * 0.5f), gap, white, textPx);
+            Draw(kFontBoard, bx + pw - U(10) - gapW, std::round(mid - textPx * 0.5f), gap, white, textPx);
         std::string name = r.name.empty() ? std::string("RIDER") : r.name;
         for (char& c : name)
             c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        const float nameX = tagX + tagW + U(11), room = px + pw - U(16) - std::fmax(gapW, U(56)) - nameX;
+        const float nameX = tagX + tagW + U(11), room = bx + pw - U(16) - std::fmax(gapW, U(56)) - nameX;
         if (Wide(kFontBoard, name.c_str(), textPx) > room) {
             while (name.size() > 1 && Wide(kFontBoard, (name + "..").c_str(), textPx) > room)
                 name.pop_back();
@@ -6804,6 +7091,7 @@ void StandingsFrame(HWND window, double now)
         }
         Draw(kFontBoard, nameX, std::round(mid - textPx * 0.5f), name.c_str(), white, textPx);
     }
+    });
     }
     if (hover && !g_boardPlace.pinned) {
         const float t = std::fmax(1.0f, std::round(scale));

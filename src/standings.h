@@ -54,6 +54,7 @@ struct Row {
     int         slot = -1;     // which rider (its place in the recording's list): the same rider from board to board
     int         maker = 0;     // Maker: its bike's
     bool        finished = false;  // over the line at the end: its place kept from there
+    double      best = -1;     // its best whole lap so far (seconds; -1 none yet)
 };
 // Where the race is (its clock from the gate dropping, as MX Simulator runs a race - from its own
 // recordings: the gate drops ~13.9 s into a race's recording; when its time is up the leader finishes the

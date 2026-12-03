@@ -16,6 +16,13 @@ SRWLOCK g_lock = SRWLOCK_INIT;
 
 void LogOpen(const wchar_t* path)
 {
+    // The last session's log kept beside it (MXS_REMASTERED_previous.log): a game restarted right after
+    // an F11 no longer loses what led up to it.
+    const wchar_t* dot = wcsrchr(path, L'.');
+    const int stem = static_cast<int>(dot ? dot - path : wcslen(path));
+    wchar_t previous[1024];
+    swprintf_s(previous, L"%.*ls_previous.log", stem, path);
+    MoveFileExW(path, previous, MOVEFILE_REPLACE_EXISTING);
     g_file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
     wcsncpy_s(g_directory, path, _TRUNCATE);

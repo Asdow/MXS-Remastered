@@ -442,7 +442,7 @@ int main(int argc, char** argv)
         settings = base.replace(base.find("Shadows=0"), 9, "Shadows=1\nShadowMap=1\nShadowDistance=60\nShadowMapSize=4096");
     else if (mode == "headshadow" || mode == "bodyshadow")  // first person: your helmet isn't drawn, a ball stands in for it in the shadow map
         settings = base.replace(base.find("Shadows=0"), 9, "Shadows=1\nShadowMap=1");
-    else if (mode == "hidehud")  // the HUD hidden while riding at once, shown with the game's menu (Esc)
+    else if (mode == "hidehud" || mode == "hudesc")  // the HUD hidden while riding at once, shown with the game's menu (Esc)
         settings = base + "[Other]\nHideHud=1\n";
     else if (mode == "dof")
         settings = base.replace(base.find("DepthOfField=0"), 14, "DepthOfField=1\nDofFocus=60");
@@ -1118,18 +1118,21 @@ int main(int argc, char** argv)
     const bool snowRoll = mode == "snowroll";
     const bool waterSpray = mode == "waterspray";
     const bool roostRun = mode == "roost" || snowRoll || waterSpray;
-    const bool hideHud = mode == "hidehud";
+    // hudesc: Esc with no menu coming up (in a replay, for its controls), then flat draws new to the screen
+    // staying from frame 160 on (the replay's own texts): never learnt as the menu - the HUD stays hidden.
+    const bool hudEsc = mode == "hudesc";
+    const bool hideHud = mode == "hidehud" || hudEsc;
     int frames = gamerTags ? 100000 : roostRun ? 2000 : rivalStep ? 700 : rivalRoost ? 320 : timing ? 160 : gateBox || wheelDrift || rival || riderFar ? 260 : hiddenWheels || rearHidden ? 200 : hideHud ? 330 : headShadow ? 40 : stadiumSwap ? 40 : 12;
     // hidehud: the game's menu over the race, a draw of its own (another texture) right of the HUD.
     // Esc opens it (frames 100-199), Esc closes it; then it's opened and closed without Esc (frames
     // 230-299: a click in it). The HUD and the menu are sampled on the frames below. At frame 315 the
     // menu's draws flash for one frame alone (flat draws matching its page by chance): never the menu.
     const int hudFrames[6] = { 3, 180, 220, 290, 318, 325 };
-    const bool hudShownAt[6] = { false, true, false, true, false, false };
+    const bool hudShownAt[6] = { false, !hudEsc, false, !hudEsc, false, false };
     Pixel hudAt[6] = {}, menuAt[6] = {};
-    GLuint menuTextures[3] = {};  // the menu: three draws of its own (a panel, its text, a button)
+    GLuint menuTextures[10] = {};  // the menu: ten draws of its own (a panel, its texts, buttons; the game's pages have 10 to 21)
     if (hideHud)
-        p_glGenTextures(3, menuTextures);
+        p_glGenTextures(10, menuTextures);
     const int menuX = static_cast<int>((1.0f + projection[0] * 0.3f) * 0.5f * W);
     LARGE_INTEGER frequency, frameStart, frameEnd, runStart;
     QueryPerformanceFrequency(&frequency);
@@ -1976,7 +1979,7 @@ int main(int argc, char** argv)
         p_glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
         p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         if (hideHud) {
-            if (frameIndex == 100 || frameIndex == 200)
+            if (frameIndex == 100 || (frameIndex == 200 && !hudEsc))
                 SendMessageA(window, WM_KEYDOWN, VK_ESCAPE, 1);
             // A HUD text that changed while the menu was open (a timer, a position: a new draw then),
             // drawn again during the race after: it's learnt with the menu's page, but alone it must
@@ -1986,7 +1989,7 @@ int main(int argc, char** argv)
                 gl.Uniform3fv(oColor, 1, white);
                 p_glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr);
             }
-            if ((frameIndex >= 100 && frameIndex < 200) || (frameIndex >= 230 && frameIndex < 300) || frameIndex == 315) {
+            if (hudEsc ? frameIndex >= 160 : (frameIndex >= 100 && frameIndex < 200) || (frameIndex >= 230 && frameIndex < 300) || frameIndex == 315) {
                 const float menuMv[16] = { 0.05f, 0, 0, 0, 0, 0.05f, 0, 0, 0, 0, 0.05f, 0, 0.3f, 0.3f, -1, 1 };
                 const float green[3] = { 0.1f, 0.9f, 0.1f };
                 GLint wasBound = 0;
@@ -2162,6 +2165,10 @@ int main(int argc, char** argv)
             fclose(in);
         }
         Check(log.find("hud: hiding the game's HUD while riding") != std::string::npos, "the log says the HUD is hidden");
+        if (hudEsc) {
+            Check(log.find("isn't open after all (nothing of a menu came up") != std::string::npos, "the log says that Esc opened no menu");
+            Check(log.find("learnt a page of the game's menu") == std::string::npos, "nothing learnt as the menu");
+        }
     } else if (!hillTree) {  // (hilltree's HUD square is thrown away by the faded rider's uniform)
         Check(hudPixel.r == 255 && hudPixel.g == 255 && hudPixel.b == 255, "the HUD is drawn after the effects, untouched");
     }

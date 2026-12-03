@@ -255,6 +255,7 @@ struct Config {
     bool   racingFlags      = false;      // a yellow / white / checkered card at the side while a flagger waves one
     bool   standings        = false;  // the top ten of the race (standings.h); where: StandingsPlace
     int    standingsSkin    = 0;      // its look: 0 the default (see-through, no logos), 1 Monster Energy Supercross (broadcasts), 2 Top of the Moto Media
+    bool   standingsPages   = false;  // past 10 riders: the next 10 swipe in every 10 s, round to the first again
     int    seeThroughDepth  = 1;          // [Debug] SeeThroughDepth=0: see-through draws (trees, the crowd) aren't drawn
                                           // again for their own depth; 2: only those the game writes afresh every frame
                                           // (the crowd, trees' billboards) aren't - only to compare frame rates; trees and
