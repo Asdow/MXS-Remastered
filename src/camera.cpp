@@ -1202,8 +1202,15 @@ bool Orient(Model& m, const double view[16], double dt, bool commit, Frame& f)
                 const double reach = std::fmax(std::fabs(std::tan(bb)) * cotY, std::fabs(std::tan(aa)) * cotX);
                 omega += 26.0 * SmoothStep(kEdge - 0.2, kEdge + 0.2, reach);
             }
-            CriticalSpring(pitch, pitchRate, tiltTarget, omega, dt);
-            CriticalSpring(yaw, yawRate, turnTarget, omega, dt);
+            // (Coming back - turned further than the tip now needs, after a landing or a whip - at least 12/s by
+            // how much further: the soft drift alone took ~1 s to come back up from 40 deg, the view aimed at
+            // the ground well after the front was back in it. Per axis: one can come back as the other holds.)
+            const auto Back = [&](double now, double target) {
+                const double over = now * target >= 0.0 ? std::fabs(now) - std::fabs(target) : std::fabs(now);
+                return std::fmax(omega, 4.0 + 8.0 * SmoothStep(0.5 * kDegToRad, 4.0 * kDegToRad, over));
+            };
+            CriticalSpring(pitch, pitchRate, tiltTarget, Back(pitch, tiltTarget), dt);
+            CriticalSpring(yaw, yawRate, turnTarget, Back(yaw, turnTarget), dt);
         }
         if (commit) {
             s.keepPitch = pitch;

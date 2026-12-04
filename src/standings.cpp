@@ -273,8 +273,8 @@ void LapTimes(const Data& d, double& lap, double& firstLap)
 // You in the race: as the gamer tags' matcher has it (your drawn rider - SetOwn), else the recording's word.
 std::atomic<int> g_ownOverride{ -1 };
 // A rider's best whole lap so far (after the first: a start isn't a lap - as the lap timer's best and
-// LapOf's), -1 none yet.
-double BestLap(const Data& d, const Rider& r)
+// LapOf's), -1 none yet; endedAt: when that lap ended (the race's clock).
+double BestLap(const Data& d, const Rider& r, double* endedAt = nullptr)
 {
     const size_t f = d.first.size(), l = d.lap.size();
     if (f == 0 || l == 0 || d.dropAt < 0)
@@ -288,8 +288,11 @@ double BestLap(const Data& d, const Rider& r)
     double best = -1.0;
     for (int k = 2; k < lap; ++k) {
         const double a = At(End(k - 1)), b = At(End(k));
-        if (a >= 0 && b >= 0 && (best < 0 || b - a < best))
+        if (a >= 0 && b >= 0 && (best < 0 || b - a < best)) {
             best = b - a;
+            if (endedAt)
+                *endedAt = b;
+        }
     }
     return best;
 }
@@ -419,6 +422,31 @@ void MakeBoard(Data& d)
             if (l > 0 && lp >= p + l)
                 row.lapsDown = static_cast<int>((lp - p) / l);
             b.rows.push_back(row);
+        }
+    }
+    // The holeshot: of those counted from the start (seen before the gate was long down, not taken up
+    // mid-race), the first through the first lap's first gate.
+    if (f > 0 && d.dropAt >= 0) {
+        for (size_t i = 0; i < d.riders.size(); ++i) {
+            const Rider& r = d.riders[i];
+            if (r.mid || r.base != 0 || r.times.empty() || r.firstSeen < 0 || r.firstSeen >= 20.0)
+                continue;
+            if (b.holeshot < 0 || r.times[0] < b.holeshotAt) {
+                b.holeshot = static_cast<int>(i);
+                b.holeshotAt = r.times[0];
+            }
+        }
+        if (b.holeshot >= 0)
+            b.holeshotAt -= d.dropAt;
+    }
+    // The race's fastest lap: the quickest of everyone's best (the first to set it, on a tie).
+    for (const int slot : order) {
+        double ended = -1;
+        const double best = BestLap(d, d.riders[static_cast<size_t>(slot)], &ended);
+        if (best > 0 && (b.fastest < 0 || best < b.fastestLap - 1e-6 || (best < b.fastestLap + 1e-6 && ended < b.fastestAt + d.dropAt))) {
+            b.fastest = slot;
+            b.fastestLap = best;
+            b.fastestAt = ended - d.dropAt;
         }
     }
     b.seconds = d.seconds;

@@ -256,6 +256,7 @@ struct Config {
     bool   standings        = false;  // the top ten of the race (standings.h); where: StandingsPlace
     int    standingsSkin    = 0;      // its look: 0 the default (see-through, no logos), 1 Monster Energy Supercross (broadcasts), 2 Top of the Moto Media
     bool   standingsPages   = false;  // past 10 riders: the next 10 swipe in every 10 s, round to the first again
+    bool   standingsPopups  = false;  // a card under the board for the holeshot and each new fastest lap
     int    seeThroughDepth  = 1;          // [Debug] SeeThroughDepth=0: see-through draws (trees, the crowd) aren't drawn
                                           // again for their own depth; 2: only those the game writes afresh every frame
                                           // (the crowd, trees' billboards) aren't - only to compare frame rates; trees and
@@ -334,6 +335,8 @@ void WriteStandingsPlace(const LapTimerPlace& place);
 // The racing flags' card (Config::racingFlags), the same way.
 LapTimerPlace ReadFlagsPlace();
 void WriteFlagsPlace(const LapTimerPlace& place);
+LapTimerPlace ReadPopupsPlace();
+void WritePopupsPlace(const LapTimerPlace& place);
 // Puts the camera and graphics tunables back to their defaults; keys and detection settings are untouched.
 void ResetTunables();
 

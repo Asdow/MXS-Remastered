@@ -484,6 +484,8 @@ constexpr float kStandingsLogoTotmHeight = 84.0f;
 DecodedImage g_makerLogosImage;
 AtlasImage   g_makerLogo[13];
 constexpr float kMakerLogoHeight = 26.0f;  // (a box's height in the atlas: drawn 17 x the board's size, kept sharp bigger)
+AtlasImage   g_makerLogoBig[13];           // (the popups' copy: drawn 29 x their size - from the small one, blurred)
+constexpr float kMakerLogoBigHeight = 72.0f;
 
 void PlaceImage(const DecodedImage& img, std::vector<uint8_t>& atlas, int x, int y, int w, int h)
 {
@@ -943,6 +945,8 @@ bool BuildAtlas(GLuint texture, float scale)
     }
     for (AtlasImage& logo : g_makerLogo)
         logo = AtlasImage{};
+    for (AtlasImage& logo : g_makerLogoBig)
+        logo = AtlasImage{};
     {
         int top = logoTop;
         for (const AtlasImage* above : { &g_logo, &g_logoShine, &g_logoRedLit, &g_standingsLogo, &g_standingsLogoTotm })
@@ -964,6 +968,26 @@ bool BuildAtlas(GLuint texture, float scale)
                     logo.u1 = static_cast<float>(1 + (col * 168 + 164) * k) / kAtlasSize;
                     logo.v0 = static_cast<float>(top + (row * 88 + 4) * k) / kAtlasSize;
                     logo.v1 = static_cast<float>(top + (row * 88 + 84) * k) / kAtlasSize;
+                }
+                // The popups' bigger copy, beside it (none where there's no room: they make do with the small).
+                const double kb = kMakerLogoBigHeight * scale / 80.0;
+                const int left = 1 + w + 4;
+                const int wb = static_cast<int>(std::lround(g_makerLogosImage.w * kb)), hb = static_cast<int>(std::lround(g_makerLogosImage.h * kb));
+                if (left + wb + 2 <= kAtlasSize && top + hb + 2 <= kAtlasSize) {
+                    PlaceImage(g_makerLogosImage, rgba, left, top, wb, hb);
+                    for (int m = 1; m <= 12; ++m) {
+                        const int col = (m - 1) % 3, row = (m - 1) / 3;
+                        AtlasImage& logo = g_makerLogoBig[m];
+                        logo.valid = true;
+                        logo.w = static_cast<float>(160 * kb);
+                        logo.h = static_cast<float>(80 * kb);
+                        logo.u0 = static_cast<float>(left + (col * 168 + 4) * kb) / kAtlasSize;
+                        logo.u1 = static_cast<float>(left + (col * 168 + 164) * kb) / kAtlasSize;
+                        logo.v0 = static_cast<float>(top + (row * 88 + 4) * kb) / kAtlasSize;
+                        logo.v1 = static_cast<float>(top + (row * 88 + 84) * kb) / kAtlasSize;
+                    }
+                } else {
+                    Log("overlay: no room in the atlas for the popups' bigger bike logos (%d x %d at %d, %d)", wb, hb, left, top);
                 }
             }
         }
@@ -2150,6 +2174,11 @@ const RowDef kRows[] = {
     Toggle(kTabGameplay, nullptr,          "Standings pages",           &Config::standingsPages).Child()
         .Help("With more than 10 riders, the standings swipe to the next 10 every 10 seconds (11-20, 21-30, ...), "
               "then back to the first 10 and round again. Off: always the top 10."),
+    Toggle(kTabGameplay, nullptr,          "Standings popups",          &Config::standingsPopups).Child()
+        .Help("TV-style popups under the standings: the HOLESHOT (the first rider through the first timing gate) and "
+              "each new FASTEST LAP of the race, with the rider's bike logo, number, name and the lap time, in the "
+              "standings skin's look. Placed when turned on; after that, move the mouse to see where they go: drag "
+              "them to move them, drag the bottom right corner to resize them, the pin beside them pins them."),
     Toggle(kTabGameplay, nullptr,          "Racing flags",              &Config::racingFlags)
         .Help("A yellow, white or checkered card at the left of the screen (the game shows only the blue flag): the "
               "white as the leader starts the last lap, the checkered as the leader finishes, the yellow while a rider "
@@ -2459,6 +2488,7 @@ std::atomic<HWND>      g_gameWindow{ nullptr };
 // A switch turned in the panel installs or removes its pack right away (see sound_packs.h).
 void SetStatus(const char* text, double now);
 void StartFlagsPlacing();  // (the racing flags turned on: placed first - RacingFlagsFrame)
+void StartPopupsPlacing();  // (the standings popups turned on: placed first - PopupsFrame)
 
 void UpdateSoundPacks(double now)
 {
@@ -2639,6 +2669,7 @@ std::atomic<bool> g_menuOpen{ false };  // read by the window procedure (the win
 extern std::atomic<int> g_timerHot[4];      // (the lap timer's, below)
 extern std::atomic<int> g_standingsHot[4];  // (the standings', below)
 extern std::atomic<int> g_flagsHot[4];      // (the racing flags', below)
+extern std::atomic<int> g_popupsHot[4];     // (the standings popups', below)
 void SetTimerHot(float x, float y, float w, float h);
 std::atomic<int>  g_wheelDelta{ 0 };    // the mouse wheel while the menu is open (WHEEL_DELTA a notch)
 #ifdef _WIN32
@@ -2687,6 +2718,13 @@ LRESULT CALLBACK PanelWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
         const int x = static_cast<short>(LOWORD(lParam)), y = static_cast<short>(HIWORD(lParam));
         if (x >= g_flagsHot[0].load() && y >= g_flagsHot[1].load() && x < g_flagsHot[0].load() + g_flagsHot[2].load() &&
             y < g_flagsHot[1].load() + g_flagsHot[3].load())
+            return 0;
+    }
+    if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) && !g_menuOpen.load(std::memory_order_relaxed) &&
+        g_popupsHot[2].load() > 0) {
+        const int x = static_cast<short>(LOWORD(lParam)), y = static_cast<short>(HIWORD(lParam));
+        if (x >= g_popupsHot[0].load() && y >= g_popupsHot[1].load() && x < g_popupsHot[0].load() + g_popupsHot[2].load() &&
+            y < g_popupsHot[1].load() + g_popupsHot[3].load())
             return 0;
     }
     if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) && !g_menuOpen.load(std::memory_order_relaxed) &&
@@ -3048,7 +3086,7 @@ bool WeatherRowHidden(const RowDef& def, const Config& cfg)
     if (def.number == &Config::sideOut && cfg.replayMount != 1 && cfg.replayMount != 2)
         return true;
     return (rainRow && cfg.weather != kWeatherRain) || (snowRow && cfg.weather != kWeatherSnow) ||
-           (autumnRow && cfg.weather != kWeatherAutumn) || ((def.option == &Config::standingsSkin || def.flag == &Config::standingsPages) && !cfg.standings) ||
+           (autumnRow && cfg.weather != kWeatherAutumn) || ((def.option == &Config::standingsSkin || def.flag == &Config::standingsPages || def.flag == &Config::standingsPopups) && !cfg.standings) ||
            (lightsRow && !cfg.stadiumLights);
 }
 
@@ -4288,6 +4326,10 @@ void BuildPanel(int screenWidth, int screenHeight, const Input& in, double now)
                 if (def.flag == &Config::racingFlags && flag) {  // turned on: where they go, first
                     StartFlagsPlacing();
                     SetStatus("CLOSE THE MENU AND DRAG THE FLAGS WHERE YOU WANT THEM - CLICK THEIR PIN WHEN DONE", now);
+                }
+                if (def.flag == &Config::standingsPopups && flag) {  // turned on: where they go, first
+                    StartPopupsPlacing();
+                    SetStatus("CLOSE THE MENU AND DRAG THE POPUPS WHERE YOU WANT THEM - CLICK THEIR PIN WHEN DONE", now);
                 }
                 if (def.flag == &Config::dabIndicator && flag) {  // turned on: is the game's Sticky Sit/Dab on?
                     g_panel.askSticky = true;
@@ -6238,11 +6280,10 @@ void LapTimerFrame(HWND window, double now)
 }
 
 // ---- The standings (Config::standings, standings.h) ---------------------------------------------
-// In the Monster Energy Supercross broadcast's look: a charcoal card, the series' logo in the title bar
-// beside Standings and the leader's lap, a blue rule, the columns (BEHIND LEADER, SEC), then the top
-// ten on dark rows - the place, the number on a blue tag, the name, and the seconds behind the leader
-// (-13.156; a lapped rider -1 LAP). Yours tinted Monster green. Moved, resized and pinned as the lap
-// timer is.
+// Three skins (Config::standingsSkin): see-through, Monster Energy Supercross, Top of the Moto. The two
+// broadcast ones share a layout: the logo (now and then this mod's credit), LIVE: and the race's clock,
+// the columns (BEHIND LEADER, INTERVAL / BEST LAP), then the rows - the place, the number on a tag with
+// its maker's strip, the maker's logo, the name, the gap. Moved, resized and pinned as the lap timer is.
 LapTimerPlace g_boardPlace;
 bool          g_boardPlaceLoaded = false;
 TimerDrag     g_boardDrag;
@@ -6474,6 +6515,46 @@ void RacingFlagsFrame(HWND window, double now)
     RestoreState(saved);
 }
 
+// ---- Standings popups (Config::standingsPopups) ------------------------------------------------------------
+// A TV card for the HOLESHOT and each new FASTEST LAP of the race (queued by StandingsFrame from the board,
+// drawn by PopupsFrame) in the standings skin's look: one at a time, 6 s each. Moved, resized and pinned as
+// the racing flags are - placed first when turned on.
+struct StandingsPopup {
+    bool        holeshot = false;
+    int         maker = 0;
+    std::string number, name;
+    double      lap = 0, queuedAt = 0, shownAt = -1;
+};
+std::vector<StandingsPopup> g_popups;
+LapTimerPlace g_popupsPlace;
+bool          g_popupsPlaceLoaded = false;
+bool          g_popupsPlacing = false;  // (just turned on: shown, to be dragged into place, till its pin is clicked)
+TimerDrag     g_popupsDrag;
+KeyState      g_popupsMouse;
+std::atomic<int> g_popupsHot[4] = { 0, 0, 0, 0 };
+
+void StartPopupsPlacing()
+{
+    if (!g_popupsPlaceLoaded) {
+        g_popupsPlace = ReadPopupsPlace();
+        g_popupsPlaceLoaded = true;
+    }
+    g_popupsPlacing = true;
+    g_popupsPlace.pinned = false;
+    Log("standings popups: turned on - to be placed (dragged, then the pin clicked)");
+}
+
+// (For tests: MXCAM_TEST_STANDINGS=holeshot|fastest[:seconds] - a made-up race on the board, its popup held
+// that far into its show; "board" alone, no popup.)
+const std::string& TestStandings()
+{
+    static const std::string text = [] {
+        char value[32] = "";
+        return GetEnvironmentVariableA("MXCAM_TEST_STANDINGS", value, sizeof value) > 0 ? std::string(value) : std::string();
+    }();
+    return text;
+}
+
 void StandingsFrame(HWND window, double now)
 {
     static double hiddenSince = -1.0;
@@ -6506,9 +6587,32 @@ void StandingsFrame(HWND window, double now)
     // What it says (the board copied only when it has changed).
     static standings::Board board;
     static unsigned version = 0;
-    const bool have = standings::Current(board, version) && !board.rows.empty();
+    bool have = standings::Current(board, version) && !board.rows.empty();
+    const std::string& testBoard = TestStandings();  // (for tests: a made-up race on the board)
+    if (!testBoard.empty()) {
+        static const char* const kNames[] = { "Jordan Wells", "Max Carver", "Tyler Brooks", "Sam Reyes", "Cole Hartman" };
+        static const char* const kNumbers[] = { "32", "7", "94", "51", "128" };
+        static const int kMakers[] = { standings::kYamaha, standings::kHonda, standings::kKtm, standings::kKawasaki, standings::kGasGas };
+        board = standings::Board{};
+        board.lap = 3;
+        board.laps = 8;
+        board.clock = 95.0;
+        board.phase = standings::kRunning;
+        for (int i = 0; i < 5; ++i) {
+            standings::Row r;
+            r.name = kNames[i];
+            r.number = kNumbers[i];
+            r.maker = kMakers[i];
+            r.slot = i;
+            r.gap = i * 1.734;
+            r.best = 61.2 + i * 0.4;
+            r.you = i == 2;
+            board.rows.push_back(r);
+        }
+        have = true;
+    }
     Note(have ? 3 : 2, have ? "shown" : "waiting for the race (no board)", have ? static_cast<int>(board.rows.size()) : -1);
-    // Places gained or lost (Top of the Moto's skin shows them: the row flashes green or red, and a green up
+    // Places gained or lost (the Monster and Top of the Moto skins show them: the row flashes green or red, and a green up
     // / red down arrow with how many takes the maker arrow's place for a moment). By rider slot; added up
     // while one is still showing. Not when riders came or went (everyone below would move) or most of the
     // order changed at once (a new race, a replay rewound).
@@ -6596,7 +6700,7 @@ void StandingsFrame(HWND window, double now)
     const int rows = have ? std::min(total, kPerPage) : 1;
     const int skin = GetConfig().standingsSkin;
     // (Title bar and column strip; Top of the Moto: its logo over those; the default: its title alone.)
-    const float headU = skin == 2 ? 109.0f : skin == 1 ? 106.0f : 28.0f;  // (Top of the Moto's column strip 3 taller)  // (Monster and Top of the Moto: the logo big over the title)
+    const float headU = skin == 1 || skin == 2 ? 109.0f : 28.0f;  // (Monster and Top of the Moto: the logo big over the bar and the columns)
     const float ui = Clamp(height / 1080.0f, 0.6f, 2.0f);
     const auto Lay = [&](float& x, float& y, float& w, float& h, float& u, float& pin, float& pinX, float& pinY) {
         u = ui * static_cast<float>(g_boardPlace.size);
@@ -6803,16 +6907,25 @@ void StandingsFrame(HWND window, double now)
             Shadowed(kFontSection, nameX, std::round(mid - textPx * 0.5f), name.c_str(), white, textPx, 0.0f);
         }
         });
-    } else if (skin == 2) {
-        // Top of the Moto Media: black, its logo centred over the board, its red and white.
-        const uint32_t card = Rgba(4, 4, 4, 0.95f), barBack = Rgba(14, 14, 14, 0.96f);
-        const uint32_t rowA = Rgba(16, 16, 16, 0.95f), rowB = Rgba(9, 9, 9, 0.95f), divider = Rgba(74, 26, 26, 0.9f);
-        const uint32_t white = Rgba(255, 255, 255, 1.0f), grey = Rgba(150, 150, 150, 1.0f);
-        const uint32_t red = Rgba(232, 20, 20, 1.0f), redText = Rgba(255, 46, 40, 1.0f);
-        const uint32_t yours = Rgba(255, 200, 40, 0.26f), yoursBar = Rgba(255, 200, 40, 1.0f);  // (yellow: the user)
+    } else {
+        // The two broadcast skins, one layout in their own colours: Top of the Moto Media (black, its red and
+        // white, yellow for you) and Monster Energy Supercross (a charcoal card, Supercross blue, Monster
+        // green for you). Each one's logo centred over the board.
+        const bool sx = skin == 1;
+        const uint32_t card = sx ? Rgba(20, 20, 22, 0.94f) : Rgba(4, 4, 4, 0.95f);
+        const uint32_t barBack = sx ? Rgba(12, 12, 14, 0.96f) : Rgba(14, 14, 14, 0.96f);
+        const uint32_t rowA = sx ? Rgba(30, 30, 33, 0.94f) : Rgba(16, 16, 16, 0.95f);
+        const uint32_t rowB = sx ? Rgba(25, 25, 28, 0.94f) : Rgba(9, 9, 9, 0.95f);
+        const uint32_t divider = sx ? Rgba(66, 66, 72, 0.9f) : Rgba(74, 26, 26, 0.9f);
+        const uint32_t white = Rgba(255, 255, 255, 1.0f), grey = sx ? Rgba(150, 152, 160, 1.0f) : Rgba(150, 150, 150, 1.0f);
+        const uint32_t rule = sx ? Rgba(52, 116, 196, 1.0f) : Rgba(232, 20, 20, 1.0f);           // (blue / red)
+        const uint32_t statusText = sx ? Rgba(84, 146, 226, 1.0f) : Rgba(255, 46, 40, 1.0f);
+        const int hr = sx ? 128 : 255, hg = sx ? 196 : 200, hb = sx ? 60 : 40;                  // (you, and LEADER: green / yellow)
+        const uint32_t yours = Rgba(hr, hg, hb, 0.26f), yoursBar = Rgba(hr, hg, hb, 1.0f);
+        const AtlasImage& brand = sx ? g_standingsLogo : g_standingsLogoTotm;
         RoundedRect(px, py, pw, ph, U(4), card);
         const float logoH = U(62);
-        // Every 40 s: Top of the Moto's logo for 30 s, then "LIVE TIMING BY" over this mod's logo for 10 s,
+        // Every 40 s: the skin's logo for 30 s, then "LIVE TIMING BY" over this mod's logo for 10 s,
         // crossfaded (0.6 s).
         static double creditClock = -1.0;
         if (creditClock < 0.0 || now < creditClock)
@@ -6820,10 +6933,10 @@ void StandingsFrame(HWND window, double now)
         const double cycle = std::fmod(now - creditClock, 40.0);
         const float creditIn = static_cast<float>(Clamp((cycle - 30.0) / 0.6, 0.0, 1.0) * Clamp((40.0 - cycle) / 0.6, 0.0, 1.0));
         const float credit = creditIn * creditIn * (3.0f - 2.0f * creditIn);
-        if (g_standingsLogoTotm.valid && credit < 1.0f) {
-            const float lh = U(54), lw = std::round(lh * g_standingsLogoTotm.w / g_standingsLogoTotm.h);
+        if (brand.valid && credit < 1.0f) {
+            const float lh = U(54), lw = std::round(lh * brand.w / brand.h);
             const float lx = std::round(px + (pw - lw) * 0.5f), ly = std::round(py + (logoH - lh) * 0.5f);
-            Quad(lx, ly, lx + lw, ly + lh, g_standingsLogoTotm.u0, g_standingsLogoTotm.v0, g_standingsLogoTotm.u1, g_standingsLogoTotm.v1, White(1.0f - credit));
+            Quad(lx, ly, lx + lw, ly + lh, brand.u0, brand.v0, brand.u1, brand.v1, White(1.0f - credit));
         }
         if (g_logo.valid && credit > 0.0f) {
             // (The logo in its own red, whatever the menu's colours are set to.)
@@ -6853,22 +6966,23 @@ void StandingsFrame(HWND window, double now)
         // its lap and time - then the laps to go and FINISHED; before the gate, how long it is.)
         char lapText[32];
         standings::StatusText(board, lapText, sizeof lapText);
-        // ("Live:" and the race's clock and laps beside it, in red - the user.)
-        // (The same size and line as "Live:": the user.)
+        // ("LIVE:" and the race's clock and laps beside it, in the skin's colour, the same size and line - the
+        // user. In capitals: "Live:" was the same size already, but its small letters looked smaller.)
         const float titlePx = U(19), titleTop = std::round(barY + (barH - titlePx) * 0.5f);
-        // (In capitals: "Live:" was the same size and line already, but its small letters looked smaller.)
         Draw(kFontBoard, px + U(12), titleTop, "LIVE:", white, titlePx);
-        Draw(kFontBoard, px + U(12) + Wide(kFontBoard, "LIVE:", titlePx) + U(7), titleTop, lapText, redText, titlePx);
-        // The columns, under a red rule. The right one: INTERVAL (behind the leader) for 45 s, then everyone's
-        // BEST LAP for 15 s, crossfaded (0.4 s).
+        Draw(kFontBoard, px + U(12) + Wide(kFontBoard, "LIVE:", titlePx) + U(7), titleTop, lapText, statusText, titlePx);
+        // The columns, under the skin's rule. The right one: INTERVAL (behind the leader) for 45 s, then
+        // everyone's BEST LAP for 15 s, crossfaded (0.4 s).
         static double columnClock = -1.0;
         if (columnClock < 0.0 || now < columnClock)
             columnClock = now;
         const double columnAt = std::fmod(now - columnClock, 60.0);
         const float bestIn = static_cast<float>(Clamp((columnAt - 45.0) / 0.4, 0.0, 1.0) * Clamp((60.0 - columnAt) / 0.4, 0.0, 1.0));
         const float intervalIn = 1.0f - bestIn;
-        const float stripY = barY + barH, stripH = U(21), smallPx = U(15), rule = std::fmax(1.0f, U(2));  // (bigger: the user)
-        Rect(px, stripY, pw, rule, red);
+        const float stripY = barY + barH, stripH = U(21), smallPx = U(15), ruleH = std::fmax(1.0f, U(2));  // (bigger: the user)
+        Rect(px, stripY, pw, ruleH, rule);
+        if (sx)
+            Rect(px, stripY + ruleH, pw, stripH - ruleH, barBack);
         const float stripText = std::round(stripY + U(1) + (stripH - smallPx) * 0.5f);
         if (intervalIn > 0.0f)
             Draw(kFontBoard, px + U(12), stripText, "BEHIND LEADER", White(intervalIn), smallPx);
@@ -6925,14 +7039,16 @@ void StandingsFrame(HWND window, double now)
                 }
             }
             const float mid = ry + rowH * 0.5f;
-            // The number in black on a white tag, a strip down its left edge in its bike maker's colour (the
-            // user's broadcast picture), then the maker's logo - for 3 s after a move, a green up / red down
-            // arrow with how many places instead, faded back.
+            // The number on its tag (Top of the Moto: black on white; Monster: white on its grey), a strip down
+            // the tag's left edge in its bike maker's colour (the user's broadcast picture), then the maker's
+            // logo - for 3 s after a move, a green up / red down arrow with how many places instead, faded back.
+            // (Both skins' the same size: Monster's bigger number and box were too big beside the logos - the user.)
             const float tagX = bx + U(36), tagW = U(30), tagH = U(17), strip = std::fmax(2.0f, U(4));
+            const uint32_t tagBack = sx ? Rgba(78, 80, 88, 1.0f) : white;
             const float tagY = std::round(mid - tagH * 0.5f);
             RoundedRect(tagX, tagY, tagW, tagH, U(2), MakerColour(r.maker));
-            RoundedRect(tagX + strip, tagY, tagW - strip, tagH, U(2), white);
-            Rect(tagX + strip, tagY, U(2), tagH, white);  // (the white square against the strip)
+            RoundedRect(tagX + strip, tagY, tagW - strip, tagH, U(2), tagBack);
+            Rect(tagX + strip, tagY, U(2), tagH, tagBack);  // (square against the strip)
             const float badge = since < 0.15f ? since / 0.15f : since < 3.0f ? 1.0f : Clamp(1.0f - (since - 3.0f) / 0.5f, 0.0f, 1.0f);
             // (The maker's logo on its box, 2:1 as the boxes are drawn; not known: its arrow.)
             const float badgeW = U(34), badgeX = tagX + tagW + U(3);
@@ -6964,7 +7080,7 @@ void StandingsFrame(HWND window, double now)
             const float nameShift = badgeW + U(6) - U(11);  // (the name after the logo's box)
             const char* number = r.number.empty() ? "-" : r.number.c_str();
             Draw(kFontBoard, std::round(tagX + strip + (tagW - strip - Wide(kFontBoard, number, numPx)) * 0.5f), std::round(mid - numPx * 0.5f), number,
-                 Rgba(10, 10, 10, 1.0f), numPx);
+                 sx ? white : Rgba(10, 10, 10, 1.0f), numPx);
             char gap[24] = "";
             if (i > 0 && r.lapsDown > 0)
                 snprintf(gap, sizeof gap, "-%d LAP%s", r.lapsDown, r.lapsDown > 1 ? "S" : "");
@@ -6984,7 +7100,7 @@ void StandingsFrame(HWND window, double now)
             const float gapW = std::fmax(intervalIn > 0.0f ? Wide(kFontBoard, gap, textPx) : 0.0f, bestIn > 0.0f ? Wide(kFontBoard, lapBest, textPx) : 0.0f);
             if (gap[0] && intervalIn > 0.0f)
                 Draw(kFontBoard, bx + pw - U(10) - Wide(kFontBoard, gap, textPx), std::round(mid - textPx * 0.5f), gap,
-                     i == 0 ? Rgba(255, 200, 40, intervalIn) : White(intervalIn), textPx);  // (LEADER in yellow)
+                     i == 0 ? Rgba(hr, hg, hb, intervalIn) : White(intervalIn), textPx);  // (LEADER in the skin's colour for you)
             if (bestIn > 0.0f)
                 Draw(kFontBoard, bx + pw - U(10) - Wide(kFontBoard, lapBest, textPx), std::round(mid - textPx * 0.5f), lapBest, White(bestIn), textPx);
             std::string name = r.name.empty() ? std::string("RIDER") : r.name;
@@ -6999,99 +7115,50 @@ void StandingsFrame(HWND window, double now)
             Draw(kFontBoard, nameX, std::round(mid - textPx * 0.5f), name.c_str(), white, textPx);
         }
         });
-    } else {
-    // The Monster Energy Supercross look: a charcoal card, Supercross blue, Monster green for you.
-    const uint32_t card = Rgba(20, 20, 22, 0.94f), stripBack = Rgba(12, 12, 14, 0.96f);
-    const uint32_t rowA = Rgba(30, 30, 33, 0.94f), rowB = Rgba(25, 25, 28, 0.94f), divider = Rgba(66, 66, 72, 0.9f);
-    const uint32_t white = Rgba(255, 255, 255, 1.0f), grey = Rgba(150, 152, 160, 1.0f);
-    const uint32_t blue = Rgba(52, 116, 196, 1.0f), blueText = Rgba(84, 146, 226, 1.0f);
-    const uint32_t green = Rgba(128, 196, 60, 1.0f), yours = Rgba(128, 196, 60, 0.26f);
-    RoundedRect(px, py, pw, ph, U(4), card);
-    // The logo big over it all, as Top of the Moto's (the user); then a bar: STANDINGS, and the race's
-    // timer and laps on the right in Supercross blue.
-    const float logoH = U(62);
-    if (g_standingsLogo.valid) {
-        const float lh = U(54), lw = std::round(lh * g_standingsLogo.w / g_standingsLogo.h);
-        const float lx = std::round(px + (pw - lw) * 0.5f), ly = std::round(py + (logoH - lh) * 0.5f);
-        Quad(lx, ly, lx + lw, ly + lh, g_standingsLogo.u0, g_standingsLogo.v0, g_standingsLogo.u1, g_standingsLogo.v1, White(1.0f));
     }
-    const float barY = py + logoH, barH = U(26);
-    Rect(px, barY, pw, barH, stripBack);
-    // (The race: its timer from the gate dropping - its time left counting down, or a race of laps
-    // its lap and time - then the laps to go and FINISHED; before the gate, how long it is.)
-    char lapText[32];
-    standings::StatusText(board, lapText, sizeof lapText);
-    const float titlePx = U(19), lapPx = U(15);
-    Draw(kFontBoard, px + U(12), std::round(barY + (barH - titlePx) * 0.5f), "Standings", white, titlePx);
-    Draw(kFontBoard, px + pw - U(12) - Wide(kFontBoard, lapText, lapPx), std::round(barY + (barH - lapPx) * 0.5f), lapText, blueText, lapPx);
-    // The columns, under a blue rule.
-    const float stripY = barY + barH, stripH = U(18), smallPx = U(13);
-    Rect(px, stripY, pw, std::fmax(1.0f, U(2)), blue);
-    Rect(px, stripY + std::fmax(1.0f, U(2)), pw, stripH - std::fmax(1.0f, U(2)), stripBack);
-    const float stripText = std::round(stripY + U(1) + (stripH - smallPx) * 0.5f);
-    Draw(kFontBoard, px + U(12), stripText, "BEHIND LEADER", white, smallPx);
-    Draw(kFontBoard, px + pw - U(12) - Wide(kFontBoard, "SEC", smallPx), stripText, "SEC", white, smallPx);
-    // The rows.
-    const float rowH = U(23), textPx = U(18), numPx = U(19);  // (the number bigger: the user)
-    float y = stripY + stripH;
-    if (!have) {
-        Rect(px, y, pw, rowH, rowA);
-        Draw(kFontBoard, px + U(12), std::round(y + (rowH - smallPx) * 0.5f), "WAITING FOR THE RACE", grey, smallPx);
-    }
-    const float firstRowY = y;
-    for (int i = 0; have && i < rows; ++i) {
-        const float ry = firstRowY + rowH * i;
-        Rect(px, ry, pw, rowH, i % 2 ? rowB : rowA);
-        if (i > 0)
-            Rect(px + U(8), ry, pw - U(16), std::fmax(1.0f, U(1)), divider);
-    }
-    if (have) Paged(firstRowY, rowH * rows, [&](int from, float dx, bool floating) {
-    const int to = std::min(total, from + kPerPage);
-    const float bx = px + dx;
-    for (int k = from; k < to; ++k) {
-        const float ry = firstRowY + rowH * (k - from);
-        char place[8];
-        snprintf(place, sizeof place, "%d.", k + 1);
-        Draw(kFontBoard, bx + U(30) - Wide(kFontBoard, place, textPx), std::round(ry + rowH * 0.5f - textPx * 0.5f), place, white, textPx);
-    }
-    for (int k = from; k < to; ++k) {
-        const int i = k;  // (its place in the race: the leader shows no gap)
-        const standings::Row& r = board.rows[static_cast<size_t>(k)];
-        const float ry = std::round(firstRowY + rowH * RowAt(k, from, floating));
-        if (r.you) {
-            Rect(bx, ry, pw, rowH, yours);
-            Rect(bx, ry, U(3), rowH, green);
+    // Popups (Config::standingsPopups, PopupsFrame draws them): the HOLESHOT and each new FASTEST LAP of the
+    // race, queued as they happen - within 8 s of it on the race's clock (not joining a race, nor turning it
+    // on, nor a recount: old news). A fastest lap still waiting gives way to a newer one.
+    {
+        static int seenHole = -1, seenFast = -1;
+        static double seenHoleAt = -1, seenFastLap = -1;
+        constexpr double kFresh = 8.0;
+        const bool want = GetConfig().standingsPopups;
+        const auto Queue = [&](bool holeshot, int slot, double lap) {
+            for (const standings::Row& r : board.rows) {
+                if (r.slot != slot)
+                    continue;
+                StandingsPopup p;
+                p.holeshot = holeshot;
+                p.maker = r.maker;
+                p.number = r.number.empty() ? "-" : r.number;
+                p.name = r.name.empty() ? "Rider" : r.name;
+                p.lap = lap;
+                p.queuedAt = now;
+                if (!holeshot)
+                    for (size_t q = g_popups.size(); q-- > 0;)
+                        if (!g_popups[q].holeshot && g_popups[q].shownAt < 0)
+                            g_popups.erase(g_popups.begin() + static_cast<std::ptrdiff_t>(q));
+                if (g_popups.size() < 4)
+                    g_popups.push_back(p);
+                Log("standings: popup %s #%s %s (%.3f s)", holeshot ? "HOLESHOT" : "FASTEST LAP", p.number.c_str(), p.name.c_str(), lap);
+                return;
+            }
+        };
+        const int hole = have ? board.holeshot : -1, fast = have ? board.fastest : -1;
+        const double holeAt = have ? board.holeshotAt : -1, fastLap = have ? board.fastestLap : -1;
+        if (hole != seenHole || std::fabs(holeAt - seenHoleAt) > 1e-3) {
+            if (want && hole >= 0 && board.clock >= 0 && board.clock - holeAt < kFresh)
+                Queue(true, hole, 0.0);
+            seenHole = hole;
+            seenHoleAt = holeAt;
         }
-        const float mid = ry + rowH * 0.5f;
-        // The number (white) on a grey tag, then an arrow in its bike maker's colour. (Was blue: the user
-        // wanted dark/medium grey.)
-        const float tagX = bx + U(36), tagW = U(36), tagH = U(20);  // (bigger, for the bigger number)
-        const float tagY = std::round(mid - tagH * 0.5f);
-        RoundedRect(tagX, tagY, tagW, tagH, U(2), Rgba(78, 80, 88, 1.0f));
-        MakerArrow(tagX + tagW + U(2), tagY, tagH, MakerColour(r.maker));
-        const char* number = r.number.empty() ? "-" : r.number.c_str();
-        Draw(kFontBoard, std::round(tagX + (tagW - Wide(kFontBoard, number, numPx)) * 0.5f), std::round(mid - numPx * 0.5f), number, white, numPx);
-        // The gap (right), then the name in what's left.
-        char gap[24] = "";
-        if (i > 0 && r.lapsDown > 0)
-            snprintf(gap, sizeof gap, "-%d LAP%s", r.lapsDown, r.lapsDown > 1 ? "S" : "");
-        else if (i > 0 && r.gap >= 0)  // (not known yet: no gap shown)
-            snprintf(gap, sizeof gap, "-%.3f", r.gap);
-        const float gapW = Wide(kFontBoard, gap, textPx);
-        if (gap[0])
-            Draw(kFontBoard, bx + pw - U(10) - gapW, std::round(mid - textPx * 0.5f), gap, white, textPx);
-        std::string name = r.name.empty() ? std::string("RIDER") : r.name;
-        for (char& c : name)
-            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        const float nameX = tagX + tagW + U(11), room = bx + pw - U(16) - std::fmax(gapW, U(56)) - nameX;
-        if (Wide(kFontBoard, name.c_str(), textPx) > room) {
-            while (name.size() > 1 && Wide(kFontBoard, (name + "..").c_str(), textPx) > room)
-                name.pop_back();
-            name += "..";
+        if (fast != seenFast || std::fabs(fastLap - seenFastLap) > 1e-4) {
+            if (want && fast >= 0 && board.clock >= 0 && board.clock - board.fastestAt < kFresh)
+                Queue(false, fast, fastLap);
+            seenFast = fast;
+            seenFastLap = fastLap;
         }
-        Draw(kFontBoard, nameX, std::round(mid - textPx * 0.5f), name.c_str(), white, textPx);
-    }
-    });
     }
     if (hover && !g_boardPlace.pinned) {
         const float t = std::fmax(1.0f, std::round(scale));
@@ -7113,6 +7180,386 @@ void StandingsFrame(HWND window, double now)
         PinIcon(pinX, pinY, pin, g_boardPlace.pinned, pinColor);
     }
     DrawBatch(width, height);
+    RestoreState(saved);
+}
+
+// The popups' card (PopupsFrame): one StandingsPopup t seconds into its show (sample: held, as it's being
+// placed), at x, y, u its scale (1: 300 x 56 at 1080 high), in skin's look. Slanted, as a broadcast's: the
+// skin's plate with the bike's logo standing taller than the dark body beside it, two stripes off its end.
+// In: the plate slides in, the logo pops, the body runs out from behind the plate (a bright edge in front),
+// the name slides in, the bar grows and a light runs along it. Out: the body back behind the plate, then
+// the plate away to the left, fading.
+void BuildStandingsPopup(const StandingsPopup& p, float t, double show, float x, float y, float u, int skin)
+{
+    const auto U = [u](float v) { return std::round(v * u); };
+    const auto Draw = [](FontId font, float px, float top, const char* str, uint32_t color, float size) {
+        const float k = g_fonts[font].lineHeight > 0 ? size / g_fonts[font].lineHeight : 1.0f;
+        TextSlanted(font, px, top, str, color, k, 0.2f);
+    };
+    const auto Wide = [](FontId font, const char* str, float size) {
+        const float k = g_fonts[font].lineHeight > 0 ? size / g_fonts[font].lineHeight : 1.0f;
+        return TextWidth(font, str, 0) * k;
+    };
+    const auto Ease = [](float a) { a = Clamp(a, 0.0f, 1.0f); return 1.0f - (1.0f - a) * (1.0f - a) * (1.0f - a); };
+    const auto Back = [](float a) {  // (past 1 and back: a pop)
+        a = Clamp(a, 0.0f, 1.0f);
+        const float c = 1.9f, b = a - 1.0f;
+        return 1.0f + (c + 1.0f) * b * b * b + c * b * b;
+    };
+    const auto Alpha = [](uint32_t c, float a) { return (c & 0x00FFFFFFu) | static_cast<uint32_t>((c >> 24) * Clamp(a, 0.0f, 1.0f) + 0.5f) << 24; };
+    // The skin's look: Monster charcoal and Supercross blue, Top of the Moto black and red, the default
+    // see-through with its gold.
+    const bool sx = skin == 1, totm = skin == 2, plain = !sx && !totm;
+    const uint32_t bodyTop = sx ? Rgba(40, 40, 45, 0.96f) : totm ? Rgba(28, 28, 28, 0.96f) : Rgba(0, 0, 0, 0.58f);
+    const uint32_t bodyBottom = sx ? Rgba(14, 14, 16, 0.96f) : totm ? Rgba(3, 3, 3, 0.96f) : Rgba(0, 0, 0, 0.32f);
+    const int ar = sx ? 52 : totm ? 232 : 255, ag = sx ? 116 : totm ? 20 : 196, ab = sx ? 196 : totm ? 20 : 90;
+    const uint32_t accent = Rgba(ar, ag, ab, 1.0f), accentDark = Rgba(ar * 3 / 5, ag * 3 / 5, ab * 3 / 5, 1.0f);
+    const uint32_t callText = plain ? Rgba(24, 18, 6, 1.0f) : White(1.0f);
+    // The shape: everything leans as the type does. A place on the card by where it would be on the card's
+    // bottom line (ref, in units of u), at height yb from its top: that line's x there.
+    constexpr float kSlant = 0.3f, kH = 56.0f;
+    const auto X = [&](float ref, float yb) { return x + (ref + kSlant * (kH - yb)) * u; };
+    const float uv = 4.0f / kAtlasSize;
+    // (Its slanted sides smoothed: a pixel's fringe fading out along each - drawn as it is, they stepped.
+    // The top and bottom lie on whole pixels.)
+    const auto Slant = [&](float xb, float top, float w, float h, uint32_t cTop, uint32_t cBottom) {
+        if (w <= 0.0f || h <= 0.0f)
+            return;
+        const float k = kSlant * h, f = std::fmin(1.0f, w * 0.5f);
+        const uint32_t clearTop = cTop & 0x00FFFFFFu, clearBottom = cBottom & 0x00FFFFFFu;
+        const Vertex bl{ xb, top + h, uv, uv, cBottom }, br{ xb + w, top + h, uv, uv, cBottom };
+        const Vertex tr{ xb + w + k, top, uv, uv, cTop }, tl{ xb + k, top, uv, uv, cTop };
+        const Vertex blOut{ xb - f, top + h, uv, uv, clearBottom }, tlOut{ xb - f + k, top, uv, uv, clearTop };
+        const Vertex brOut{ xb + w + f, top + h, uv, uv, clearBottom }, trOut{ xb + w + f + k, top, uv, uv, clearTop };
+        g_batch.insert(g_batch.end(), { bl, br, tr, bl, tr, tl, blOut, bl, tl, blOut, tl, tlOut, br, brOut, trOut, br, trOut, tr });
+    };
+    // The timeline.
+    const float closing = Clamp((t - static_cast<float>(show - 0.6)) / 0.6f, 0.0f, 1.0f);
+    const float plateIn = Ease(t / 0.3f), plateOut = Ease((closing - 0.45f) / 0.55f);
+    const float plateDx = std::round(-U(28) * (1.0f - plateIn) - U(36) * plateOut);
+    const float fade = Clamp(t / 0.12f, 0.0f, 1.0f) * (1.0f - plateOut);
+    const float reveal = Ease((t - 0.18f) / 0.4f) * (1.0f - Ease(closing / 0.5f));
+    const size_t begin = g_batch.size();
+    const float H = U(kH);
+    const float bodyTopY = y + U(7), bodyH = U(42);
+    // The body, run out from behind the plate as far as reveal has it (its slanted end leading; what's on
+    // it clipped there).
+    if (reveal > 0.002f) {
+        const float edgeRef = 78.0f + (300.0f - 78.0f) * reveal;  // (its end, on the card's bottom line: shut, its shadow too under the plate)
+        const auto Upto = [&](float from, float w) { return Clamp(edgeRef - from, 0.0f, w) * u; };
+        const float shadow = std::fmax(1.0f, U(3)), bodyW = Upto(74, 186);
+        Slant(X(74, 49) + shadow, bodyTopY + shadow, bodyW, bodyH, Rgba(0, 0, 0, plain ? 0.0f : 0.35f), Rgba(0, 0, 0, plain ? 0.0f : 0.35f));
+        Slant(X(74, 49), bodyTopY, bodyW, bodyH, bodyTop, bodyBottom);
+        Slant(X(74, 8), bodyTopY, bodyW, std::fmax(1.0f, U(1)), White(plain ? 0.0f : 0.12f), White(plain ? 0.0f : 0.12f));  // (a light along its top)
+        // Two stripes off its end.
+        Slant(X(264, 49), bodyTopY, Upto(264, 7), bodyH, accent, accentDark);
+        Slant(X(276, 49), bodyTopY, Upto(276, 4), bodyH, Alpha(accent, 0.6f), Alpha(accentDark, 0.6f));
+        // The bright edge on its end as it runs out (not as it goes back in).
+        if (reveal < 0.999f && closing <= 0.0f && bodyW > 0.0f) {
+            const float glow = U(20), k = kSlant * bodyH, eb = X(74, 49) + bodyW;
+            const Vertex a{ eb - glow, bodyTopY + bodyH, uv, uv, Rgba(ar, ag, ab, 0.0f) }, b{ eb, bodyTopY + bodyH, uv, uv, White(0.85f) };
+            const Vertex c{ eb + k, bodyTopY, uv, uv, White(0.85f) }, d{ eb - glow + k, bodyTopY, uv, uv, Rgba(ar, ag, ab, 0.0f) };
+            g_batch.insert(g_batch.end(), { a, b, c, a, c, d });
+        }
+        const size_t bodyBegin = g_batch.size();
+        // The number on its tag (as the board's: the maker's strip down its left), the name beside it.
+        const float slide = Ease((t - 0.35f) / 0.35f), nameA = Clamp((t - 0.35f) / 0.25f, 0.0f, 1.0f);
+        if (nameA > 0.0f) {
+            const float off = std::round(-U(14) * (1.0f - slide));
+            const float tagTop = y + U(12), tagH = U(17), tagW = U(30), strip = std::fmax(2.0f, U(4));
+            const float tagXb = X(94, 29) + off;
+            const uint32_t tagBack = sx ? Rgba(78, 80, 88, 1.0f) : plain ? Rgba(236, 236, 240, 0.95f) : White(1.0f);
+            Slant(tagXb, tagTop, strip, tagH, Alpha(MakerColour(p.maker), nameA), Alpha(MakerColour(p.maker), nameA));
+            Slant(tagXb + strip, tagTop, tagW - strip, tagH, Alpha(tagBack, nameA), Alpha(tagBack, nameA));
+            const float numPx = U(15), mid = kSlant * tagH * 0.5f;
+            Draw(kFontBoard, std::round(tagXb + mid + strip + (tagW - strip - Wide(kFontBoard, p.number.c_str(), numPx)) * 0.5f),
+                 std::round(tagTop + (tagH - numPx) * 0.5f), p.number.c_str(), Alpha(sx ? White(1.0f) : Rgba(10, 10, 10, 1.0f), nameA), numPx);
+            // (The broadcast skins' names in capitals, the default's as they are - as their rows.)
+            const FontId font = plain ? kFontSection : kFontBoard;
+            const float textPx = U(20), nameX = std::round(tagXb + mid + tagW + U(9));
+            const float room = X(250, 21) - nameX;
+            std::string name = p.name;
+            if (!plain)
+                for (char& c : name)
+                    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            if (Wide(font, name.c_str(), textPx) > room) {
+                while (name.size() > 1 && Wide(font, (name + "..").c_str(), textPx) > room)
+                    name.pop_back();
+                name += "..";
+            }
+            const float nameY = std::round(tagTop + (tagH - textPx) * 0.5f);
+            if (plain)  // (the default skin's text shadowed, as its rows)
+                Draw(font, nameX + std::fmax(1.0f, U(1.5f)), nameY + std::fmax(1.0f, U(1.5f)), name.c_str(), Rgba(0, 0, 0, 0.65f * nameA), textPx);
+            Draw(font, nameX, nameY, name.c_str(), White(nameA), textPx);
+        }
+        // The call on the skin's bar - HOLESHOT, or FASTEST LAP and the time - spaced out, growing from the left.
+        const float grow = Ease((t - 0.45f) / 0.3f);
+        if (grow > 0.0f) {
+            const float barTop = y + U(32), barH = U(16), barXb = X(94, 48), barW = U(156) * grow;  // (taller, its text bigger: the user)
+            Slant(barXb, barTop, barW, barH, accent, accentDark);
+            char call[40];
+            if (p.holeshot) {
+                snprintf(call, sizeof call, "HOLESHOT");
+            } else {
+                const int whole = static_cast<int>(p.lap / 60.0);
+                if (whole > 0)
+                    snprintf(call, sizeof call, "FASTEST LAP   %d:%06.3f", whole, p.lap - whole * 60.0);
+                else
+                    snprintf(call, sizeof call, "FASTEST LAP   %.3f", p.lap);
+            }
+            const float callPx = U(14.5f), spacing = U(2.2f);
+            float callW = 0;
+            for (const char* c = call; *c; ++c) {
+                const char one[2] = { *c, 0 };
+                callW += Wide(kFontBoard, one, callPx) + (c[1] ? spacing : 0.0f);
+            }
+            const float callA = Clamp((t - 0.6f) / 0.2f, 0.0f, 1.0f);
+            if (callA > 0.0f) {
+                float cx = std::round(barXb + kSlant * barH * 0.5f + (U(156) - callW) * 0.5f);
+                const size_t callBegin = g_batch.size();
+                for (const char* c = call; *c; ++c) {
+                    const char one[2] = { *c, 0 };
+                    Draw(kFontBoard, std::round(cx), std::round(barTop + (barH - callPx) * 0.5f), one, Alpha(callText, callA), callPx);
+                    cx += Wide(kFontBoard, one, callPx) + spacing;
+                }
+                g_clips.push_back({ callBegin, g_batch.size(), barXb, barTop, barW + kSlant * barH, barH });
+            }
+            // (A light along the bar once it's there: a band of the bar's own slant, kept inside it.)
+            const float run = (t - 0.8f) / 0.55f;
+            if (run > 0.0f && run < 1.0f) {
+                const float band = U(26), at = barXb + (U(156) - band) * run, glow = 0.5f * std::sin(3.14159f * run);
+                const float k = kSlant * barH, half = band * 0.5f;
+                const Vertex a{ at, barTop + barH, uv, uv, White(0.0f) }, b{ at + half, barTop + barH, uv, uv, White(glow) };
+                const Vertex c{ at + half + k, barTop, uv, uv, White(glow) }, d{ at + k, barTop, uv, uv, White(0.0f) };
+                const Vertex e{ at + band, barTop + barH, uv, uv, White(0.0f) }, f{ at + band + k, barTop, uv, uv, White(0.0f) };
+                g_batch.insert(g_batch.end(), { a, b, c, a, c, d, b, e, f, b, f, c });
+            }
+        }
+        const float edge = X(74, 49) + bodyW;  // (what's on it: up to its end at the bottom)
+        // What's on it inside its run so far (clip ranges don't nest: the run's put round the pieces between
+        // the ones already there, and theirs narrowed to it too).
+        const float clipW = edge - x;
+        size_t at = bodyBegin;
+        std::vector<ClipRange> inner;
+        while (!g_clips.empty() && g_clips.back().begin >= bodyBegin) {
+            inner.insert(inner.begin(), g_clips.back());
+            g_clips.pop_back();
+        }
+        const auto Cut = [&](size_t from, size_t to) {
+            if (to > from)
+                g_clips.push_back({ from, to, x, y, clipW, H + U(4) });
+        };
+        for (ClipRange c : inner) {
+            Cut(at, c.begin);
+            const float x0 = std::fmax(c.x, x), x1 = std::fmin(c.x + c.w, x + clipW);
+            c.x = x0;
+            c.w = std::fmax(0.0f, x1 - x0);
+            g_clips.push_back(c);
+            at = c.end;
+        }
+        Cut(at, g_batch.size());
+    }
+    // The plate over the body's start: the skin's colour, a light down its cut edge, the bike's logo on its
+    // box (not known: its maker's colour) popping in.
+    {
+        const float shadow = std::fmax(1.0f, U(3));
+        Slant(X(0, 56) + plateDx + shadow, y + shadow, U(82), H, Rgba(0, 0, 0, plain ? 0.2f : 0.35f), Rgba(0, 0, 0, plain ? 0.2f : 0.35f));
+        Slant(X(0, 56) + plateDx, y, U(82), H, accent, accentDark);
+        Slant(X(80, 56) + plateDx, y, std::fmax(1.0f, U(2)), H, White(0.4f), White(0.1f));
+        const float pop = Back((t - 0.08f) / 0.4f);
+        if (pop > 0.01f) {
+            const float w = U(58) * pop, h = U(29) * pop;
+            const float cx = X(41, 28) + plateDx, cy = y + U(28);
+            const float x0 = std::round(cx - w * 0.5f), y0 = std::round(cy - h * 0.5f);
+            const AtlasImage* logo = p.maker >= 1 && p.maker <= 12 && g_makerLogoBig[p.maker].valid ? &g_makerLogoBig[p.maker]
+                                     : p.maker >= 1 && p.maker <= 12 && g_makerLogo[p.maker].valid  ? &g_makerLogo[p.maker] : nullptr;
+            if (logo)
+                Quad(x0, y0, x0 + std::round(w), y0 + std::round(h), logo->u0, logo->v0, logo->u1, logo->v1, White(Clamp(pop, 0.0f, 1.0f)));
+            else
+                RoundedRect(x0, y0, std::round(w), std::round(h), U(3), MakerColour(p.maker));
+        }
+    }
+    // Faded in at the start and out as the plate goes.
+    for (size_t v = begin; v < g_batch.size(); ++v)
+        g_batch[v].color = Alpha(g_batch[v].color, fade);
+}
+
+void PopupsFrame(HWND window, double now)
+{
+    const Config& cfg = GetConfig();
+    const auto NotHot = [] {
+        for (auto& v : g_popupsHot)
+            v = 0;
+    };
+    constexpr double kShow = 6.0;
+    if (!cfg.standings || !cfg.standingsPopups) {
+        g_popups.clear();
+        g_popupsPlacing = false;
+    }
+    if (!cfg.standings || !cfg.standingsPopups || !SceneOnScreen() || GameMenuPageShown()) {
+        NotHot();
+        g_popupsDrag = TimerDrag{};
+        return;
+    }
+    // The queue: waiting too long (hidden a while) dropped; the one up gone after its 6 s; the next one up.
+    while (!g_popups.empty() && g_popups.front().shownAt < 0 && now - g_popups.front().queuedAt > 20.0)
+        g_popups.erase(g_popups.begin());
+    if (!g_popups.empty() && g_popups.front().shownAt >= 0 && now - g_popups.front().shownAt >= kShow)
+        g_popups.erase(g_popups.begin());
+    if (!g_popups.empty() && g_popups.front().shownAt < 0)
+        g_popups.front().shownAt = now;
+    const std::string& test = TestStandings();
+    if (!test.empty() && test != "board") {  // (the test's popup, held)
+        const size_t colon = test.find(':');
+        StandingsPopup p;
+        p.holeshot = test.compare(0, 8, "holeshot") == 0;
+        p.maker = standings::kYamaha;
+        p.number = "32";
+        p.name = "Jordan Wells";
+        p.lap = 61.2;
+        p.shownAt = now - (colon != std::string::npos ? atof(test.c_str() + colon + 1) : 3.0);
+        g_popups.assign(1, p);
+    }
+    RECT client;
+    if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
+        return;
+    const int width = client.right, height = client.bottom;
+    if (!g_popupsPlaceLoaded) {
+        g_popupsPlace = ReadPopupsPlace();
+        g_popupsPlaceLoaded = true;
+    }
+    // Its place: the card (300 x 56 at 1080 high, times its size), its pin beside it.
+    const float ui = Clamp(height / 1080.0f, 0.6f, 2.0f);
+    float x = 0, y = 0, w = 0, h = 0, u = 1, pin = 0, pinX = 0, pinY = 0;
+    const auto Lay = [&] {
+        u = height / 1080.0f * static_cast<float>(g_popupsPlace.size);
+        w = std::round(300.0f * u);
+        h = std::round(56.0f * u);
+        pin = std::round(std::fmax(14.0f * ui, 20.0f * u));
+        const float maxX = std::fmax(0.0f, width - w - pin - 4.0f * ui), maxY = std::fmax(0.0f, height - h);
+        x = std::round(Clamp(static_cast<float>(g_popupsPlace.x) * width, 0.0f, maxX));
+        y = std::round(Clamp(static_cast<float>(g_popupsPlace.y) * height, 0.0f, maxY));
+        pinX = x + w + std::round(4.0f * ui);
+        pinY = y;
+    };
+    Lay();
+    // The mouse: dragging the card (or its outline), its corner to resize, the pin.
+    float mx = -1, my = -1;
+    const bool cursor = GameHasFocus() && GameCursorPos(mx, my) && mx >= 0 && my >= 0 && mx < width && my < height;
+    static float lastMx = -1, lastMy = -1;
+    static double movedAt = -1e9;
+    if (cursor && (mx != lastMx || my != lastMy)) {
+        movedAt = now;
+        lastMx = mx;
+        lastMy = my;
+    }
+    const bool up = !g_popups.empty() && g_popups.front().shownAt >= 0;
+    const bool busy0 = g_popupsDrag.dragging || g_popupsDrag.resizing;
+    const bool ghost = !up && !g_popupsPlacing && (busy0 || (cursor && now - movedAt < 3.0 && !HideGameOverlayNow(true)));
+    const bool shown = up || g_popupsPlacing || ghost;
+    const auto Inside = [&](float ax, float ay, float aw, float ah) { return cursor && mx >= ax && mx < ax + aw && my >= ay && my < ay + ah; };
+    const bool wasDown = g_popupsMouse.down;
+    PollKey(g_popupsMouse, VK_LBUTTON, false, now);
+    const bool down = g_popupsMouse.down, pressed = down && !wasDown, released = !down && wasDown;
+    const float grip = std::round(0.8f * pin);
+    if (shown) {
+        if (pressed && Inside(pinX, pinY, pin, pin)) {
+            g_popupsPlace.pinned = !g_popupsPlace.pinned;
+            WritePopupsPlace(g_popupsPlace);
+            Log("standings popups: %s", g_popupsPlace.pinned ? "pinned" : "unpinned");
+            if (g_popupsPlace.pinned && g_popupsPlacing) {
+                g_popupsPlacing = false;
+                Log("standings popups: placed at %.3f %.3f (size %.2f)", g_popupsPlace.x, g_popupsPlace.y, g_popupsPlace.size);
+            }
+        } else if (pressed && !g_popupsPlace.pinned && Inside(x + w - grip, y + h - grip, grip, grip)) {
+            g_popupsDrag.resizing = true;
+            g_popupsDrag.grabFromLeft = std::fmax(8.0f, mx - x);
+            g_popupsDrag.startSize = static_cast<float>(g_popupsPlace.size);
+        } else if (pressed && !g_popupsPlace.pinned && Inside(x, y, w, h)) {
+            g_popupsDrag.dragging = true;
+            g_popupsDrag.grabX = mx - x;
+            g_popupsDrag.grabY = my - y;
+        }
+    }
+    if (down && cursor && g_popupsDrag.dragging) {
+        g_popupsPlace.x = Clamp((mx - g_popupsDrag.grabX) / width, 0.0f, 1.0f);
+        g_popupsPlace.y = Clamp((my - g_popupsDrag.grabY) / height, 0.0f, 1.0f);
+    } else if (down && cursor && g_popupsDrag.resizing) {
+        g_popupsPlace.size = Clamp(g_popupsDrag.startSize * std::fmax(8.0f, mx - x) / g_popupsDrag.grabFromLeft, 0.4f, 4.0f);
+    }
+    if (released || !down) {
+        if (g_popupsDrag.dragging || g_popupsDrag.resizing)
+            WritePopupsPlace(g_popupsPlace);
+        g_popupsDrag = TimerDrag{};
+    }
+    Lay();
+    const bool busy = g_popupsDrag.dragging || g_popupsDrag.resizing;
+    const bool hover = shown && (busy || Inside(x, y, w, h) || Inside(pinX, pinY, pin, pin));
+    // (Its presses kept from the game: the card and its pin - pinned, the pin alone.)
+    if (!shown) {
+        NotHot();
+        return;
+    }
+    g_popupsHot[0] = static_cast<int>(g_popupsPlace.pinned ? pinX : x);
+    g_popupsHot[1] = static_cast<int>(g_popupsPlace.pinned ? pinY : y);
+    g_popupsHot[2] = static_cast<int>(g_popupsPlace.pinned ? (hover ? pin : 0) : pinX + pin - x);
+    g_popupsHot[3] = static_cast<int>(g_popupsPlace.pinned ? pin : h);
+    const float scale = std::round(Clamp(std::fmin(height / 1080.0f, width / 1440.0f), 0.6f, 2.0f) * 20.0f) / 20.0f;  // (as the menu's)
+    SubclassWindow(window);
+    SavedState saved;
+    SaveState(saved);
+    if (EnsureResources(scale)) {
+        g_batch.clear();
+        g_keepRanges.clear();
+        g_clips.clear();
+        const int skin = cfg.standingsSkin;
+        if (up) {
+            const StandingsPopup& p = g_popups.front();
+            BuildStandingsPopup(p, static_cast<float>(now - p.shownAt), kShow, x, y, u, skin);
+        } else if (g_popupsPlacing) {
+            // Being placed: a sample, held, and what to do under it.
+            StandingsPopup sample;
+            sample.holeshot = true;
+            sample.maker = standings::kYamaha;
+            sample.number = "1";
+            sample.name = "Rider Name";
+            BuildStandingsPopup(sample, 3.0f, 1e9, x, y, u, skin);
+            const char* hint = "Drag the popups where you want them, then click the pin";
+            const float hk = g_fonts[kFontSection].lineHeight > 0 ? std::round(15.0f * ui) / g_fonts[kFontSection].lineHeight : 1.0f;
+            const float hw = TextWidth(kFontSection, hint, 0) * hk, pad = std::round(6.0f * ui);
+            const float hx = std::round(Clamp(x, 0.0f, std::fmax(0.0f, width - hw - 2 * pad)));
+            const float hy = y + h + std::round(8.0f * ui) + std::round(15.0f * ui) + 2 * pad <= height ? std::round(y + h + 8.0f * ui)
+                                                                                                    : std::round(y - 8.0f * ui - 15.0f * ui - 2 * pad);
+            RoundedRect(hx, hy, hw + 2 * pad, std::round(15.0f * ui) + 2 * pad, std::round(4.0f * ui), Rgba(12, 13, 17, 0.8f));
+            TextScaled(kFontSection, hx + pad, hy + pad, hint, Rgba(255, 255, 255, 0.95f), hk);
+        } else {
+            // Where they go: a faint card, POPUPS on it.
+            RoundedRect(x, y, w, h, std::round(0.12f * h), Rgba(12, 13, 17, 0.45f));
+            const float k = g_fonts[kFontSection].lineHeight > 0 ? std::round(0.3f * h) / g_fonts[kFontSection].lineHeight : 1.0f;
+            const float tw = TextWidth(kFontSection, "POPUPS", 0) * k;
+            TextScaled(kFontSection, std::round(x + (w - tw) * 0.5f), std::round(y + (h - 0.3f * h) * 0.5f), "POPUPS", Rgba(255, 255, 255, 0.65f), k);
+        }
+        if (hover || ghost || g_popupsPlacing) {
+            const float t = std::fmax(1.0f, std::round(scale));
+            const uint32_t line = Rgba(255, 255, 255, hover ? 0.45f : 0.25f);
+            Rect(x, y, w, t, line);
+            Rect(x, y + h - t, w, t, line);
+            Rect(x, y, t, h, line);
+            Rect(x + w - t, y, t, h, line);
+            if (!g_popupsPlace.pinned) {  // (the resizing corner)
+                const float gx = x + w, gy = y + h;
+                for (int i = 1; i <= 3; ++i) {
+                    const float o = grip * (0.28f * i);
+                    Segment(gx - o, gy - std::round(2 * t), gx - std::round(2 * t), gy - o, std::fmax(1.2f, t), Rgba(255, 255, 255, 0.5f));
+                }
+            }
+            RoundedRect(pinX, pinY, pin, pin, std::round(0.2f * pin), Rgba(10, 12, 16, 0.72f));
+            const bool pinHot = Inside(pinX, pinY, pin, pin);
+            const uint32_t pinColor = g_popupsPlace.pinned ? Rgba(255, 196, 64, 1.0f) : (pinHot ? Rgba(255, 255, 255, 1.0f) : Rgba(200, 202, 210, 1.0f));
+            PinIcon(pinX, pinY, pin, g_popupsPlace.pinned, pinColor);
+        }
+        DrawBatch(width, height);
+    }
     RestoreState(saved);
 }
 
@@ -7433,6 +7880,7 @@ void OverlayFrame(HDC dc)
             RacingFlagsFrame(window, now);
             LapTimerFrame(window, now);
             StandingsFrame(window, now);
+            PopupsFrame(window, now);
             StartupHintFrame(window, now);  // (which key opens the menu, for a few seconds after the start)
             ClosedWarningFrame(window, now);  // (the first person mod's hotkey with the replay cameras on)
             return;

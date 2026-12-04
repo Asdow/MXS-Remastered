@@ -435,6 +435,7 @@ std::vector<TunableValue> Tunables(const Config& c)
         { L"Other",     L"Standings",            c.standings ? 1.0 : 0.0 },
         { L"Other",     L"StandingsSkin",        static_cast<double>(c.standingsSkin) },
         { L"Other",     L"StandingsPages",       c.standingsPages ? 1.0 : 0.0 },
+        { L"Other",     L"StandingsPopups",      c.standingsPopups ? 1.0 : 0.0 },
         { L"Other",     L"GamerTags",            c.gamerTags ? 1.0 : 0.0 },
         { L"Other",     L"GamerTagDistance",     c.gamerTagDistance },
         { L"Other",     L"GamerTagSize",         c.gamerTagSize },
@@ -690,6 +691,7 @@ void CopyTunables(const Config& from, Config& to)
     to.standings            = from.standings;
     to.standingsSkin        = from.standingsSkin;
     to.standingsPages       = from.standingsPages;
+    to.standingsPopups      = from.standingsPopups;
     to.gamerTags            = from.gamerTags;
     to.gamerTagDistance     = from.gamerTagDistance;
     to.gamerTagSize         = from.gamerTagSize;
@@ -860,6 +862,14 @@ LapTimerPlace ReadFlagsPlace()
     return ReadPanelPlace(L"FlagsPlace", place);
 }
 void WriteFlagsPlace(const LapTimerPlace& place) { WritePanelPlace(L"FlagsPlace", place); }
+LapTimerPlace ReadPopupsPlace()
+{
+    LapTimerPlace place;  // (low on the left, as a TV's name card)
+    place.x = 0.02;
+    place.y = 0.8;
+    return ReadPanelPlace(L"PopupsPlace", place);
+}
+void WritePopupsPlace(const LapTimerPlace& place) { WritePanelPlace(L"PopupsPlace", place); }
 
 namespace {
 
@@ -1094,6 +1104,7 @@ Config ParseConfig(const Config& base)
     c.standings        = ReadInt(L"Other", L"Standings", c.standings) != 0;
     c.standingsSkin    = Clamp(ReadInt(L"Other", L"StandingsSkin", c.standingsSkin), 0, 2);
     c.standingsPages   = ReadInt(L"Other", L"StandingsPages", c.standingsPages) != 0;
+    c.standingsPopups  = ReadInt(L"Other", L"StandingsPopups", c.standingsPopups) != 0;
     c.gamerTags        = ReadInt(L"Other", L"GamerTags", c.gamerTags) != 0;
     c.gamerTagDistance = Clamp(ReadDouble(L"Other", L"GamerTagDistance", c.gamerTagDistance), 10.0, 150.0);
     c.gamerTagSize     = Clamp(ReadDouble(L"Other", L"GamerTagSize", c.gamerTagSize), 0.5, 2.0);

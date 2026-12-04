@@ -78,6 +78,13 @@ int main()
         Check(b.rows[3].lapsDown == 2 && b.rows[2].lapsDown == 0, "a lapped rider shows the laps down (D: 910 units behind, 2 laps)");
         Check(b.rows[2].you, "yours marked");
     }
+    // The holeshot: A first through the first gate (100 units from the start: 4 s, less the gate's drop seen
+    // a moment in). The fastest lap: A's (400 units at 25 u/s: 16 s), every lap the same - the first one
+    // counted, lap 2, ending at the finish line 410 + 400 = 810 units round.
+    printf("  holeshot slot %d at %.2f s; fastest lap slot %d %.3f s, ended %.2f s\n", b.holeshot, b.holeshotAt, b.fastest, b.fastestLap, b.fastestAt);
+    Check(b.holeshot == 0 && std::fabs(b.holeshotAt - 4.0) < 0.2, "the holeshot: the first through the first gate, when");
+    Check(b.fastest == 0 && std::fabs(b.fastestLap - 16.0) < 0.05 && std::fabs(b.fastestAt - 810.0 / 25.0) < 0.2,
+          "the fastest lap: whose, how long, and when it was first set");
     Check(b.rows.size() == 4 && b.rows[0].maker == standings::kHonda && b.rows[1].maker == standings::kSuzuki &&
               b.rows[2].maker == standings::kYamaha && b.rows[3].maker == standings::kKtm, "each rider's maker from the bike's model");
     Check(standings::MakerOf("2025 ktm 250|x") == standings::kKtm && standings::MakerOf("kx250f|x") == standings::kKawasaki &&

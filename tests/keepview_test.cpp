@@ -202,6 +202,8 @@ struct Whip {
     double airborne = 0;     // the camera's own idea of it, at most
     double heldReach = 0;    // the tip's distance toward the edge with the swing held (-1..1 units of the screen)
     double firstT = 0;
+    double backAt5 = -1;     // from the swing coming back (3.6 s): how long until the tilt is under 5 deg (s; -1 never)
+    double highest = -1;     // from then on: the tip's highest on screen (y, -1..1; above the middle = over-tilted)
     bool tracked = true;
 };
 
@@ -227,7 +229,7 @@ Whip RideWhip(double keep, double camPitchDeg = -6.0, double whipYawDeg = 70.0, 
     for (;;) {
         QueryPerformanceCounter(&now);
         const double t = double(now.QuadPart - start.QuadPart) / frequency.QuadPart;
-        if (t > 4.2)
+        if (t > 4.2 + (jump ? 0.0 : 0.8))
             break;
         const double dt = t - lastClock;
         lastClock = t;
@@ -277,6 +279,12 @@ Whip RideWhip(double keep, double camPitchDeg = -6.0, double whipYawDeg = 70.0, 
                 w.heldReach = reach;
                 w.endTilt = tel.keepTiltDeg;
                 w.endTurn = tel.keepTurnDeg;
+            }
+            if (tp >= 3.6) {
+                if (w.backAt5 < 0 && std::fabs(tel.keepTiltDeg) < 5.0)
+                    w.backAt5 = tp - 3.6;
+                if (ahead)
+                    w.highest = std::fmax(w.highest, y);
             }
             if (w.frames == 0) w.firstT = t;
             ++w.frames;
@@ -403,6 +411,16 @@ int main()
     Check(n0.worst > 1.0, "off: nose down, the front drops out");
     Check(n1.endTilt > 20.0 && n1.offTime < 0.25 * n0.offTime, "50%: nose down it follows the front all the way (not taken for a crash)");
     Check(n2.worst < n1.worst && n2.offTime <= n1.offTime, "100%: further in than 50%");
+
+    printf("\nComing back up: the view 25 deg down (the front in view when level), nosed 30 deg down, back level over 0.35 s from 3.6 s\n");
+    g_noseDown = -30.0;
+    const Whip b1 = RideWhip(0.5, -25.0, 0.0, 0.0), b2 = RideWhip(1.0, -25.0, 0.0, 0.0);
+    g_noseDown = 0.0;
+    printf("  50%%: tilted %+.1f deg, back under 5 deg %.0f ms after the nose starts back up; 100%%: %+.1f deg, %.0f ms; the tip at most %+.2f up the screen\n",
+           b1.tilt, b1.backAt5 * 1000, b2.tilt, b2.backAt5 * 1000, std::fmax(b1.highest, b2.highest));
+    Check(b1.tilt > 10.0 && b2.tilt > 10.0, "it did tilt down (the test is a real one)");
+    Check(b1.backAt5 >= 0 && b1.backAt5 < 0.55 && b2.backAt5 >= 0 && b2.backAt5 < 0.55, "back up quickly once the front is back in view (not a slow drift)");
+    Check(std::fmax(b1.highest, b2.highest) < 0.0, "coming back never leaves the view aimed so low the tip is above the middle");
 
     printf("\nOver a jump (1.2 s in the air), nosed 30 deg down in the air: 50%% against 100%%\n");
     g_noseDown = -30.0;
