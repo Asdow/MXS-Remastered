@@ -180,7 +180,6 @@ uniform sampler2D u_detail;     // tiling dirt detail: normal xy, height, albedo
 uniform sampler2D u_detailFrag; // Dirt texture woodchip / rocky: r how much of a texel is a fragment (a chip, a stone), g its tone (times r)
 uniform float u_fragOn;         // 0: none (default, hardpack)
 uniform vec3  u_fragDark, u_fragLight;  // a fragment's colour, dark to light tone, over the ground's own brightness
-uniform sampler2D u_snowPuffs;  // tiling snow clumps: normal xy, height (MakeSnowPuffTexture)
 uniform sampler2D u_skyShot;    // the window's image once the game had drawn its sky (SnapshotSky)
 uniform float u_skyShotOn;
 uniform sampler2D u_seeShot;    // and at the first see-through draw after the terrain (SnapshotSeeThrough)
@@ -283,6 +282,9 @@ uniform vec3  u_stadiumColor[16]; // their colour x how many lamps (x the settin
 uniform float u_stadiumReach;   // game units: half as bright this far off
 uniform float u_snow;           // WEATHER: 0..1 snow on the ground and an overcast sky (0: no weather)
 uniform float u_snowAmount;     // how much of it lies on the ground (Config::snowAmount: 0.75 the snow as it was made)
+uniform float u_snowDepth;      // how deep (Config::snowDepth, 0..1: a dusting .. deep)
+uniform vec4  u_riderSpots[32];  // every bike and rider drawn (view space; w: how far round it), no snow on them
+uniform int   u_riderSpotCount;
 uniform float u_leaves;         // WEATHER autumn: how many leaves lie on the ground (Config::leafAmount; 0 off)
 uniform sampler2D u_leafTex;    // leaf litter (tiling): r how much is a leaf, g its colour, b its shade, a which leaf (0..1)
 uniform vec2  u_leafPhaseA, u_leafPhaseB;  // the two (turned) leaf layers' phase at the camera (CPU, double)
@@ -463,8 +465,8 @@ vec2 LightAt(vec2 uv, float z)
 const int kPatternDirt = 0, kPatternDirtFine = 1, kPatternClods = 2, kPatternPatches = 3, kPatternPatchesWide = 4,
           kPatternRutFloor = 5, kPatternRutClods = 6, kPatternRutCrumbs = 7, kPatternDrifts = 8, kPatternDriftsFine = 9,
           kPatternSnow = 10, kPatternPuddles = 11, kPatternPuddlesFine = 12, kPatternRipples = 13,
-          kPatternSnowPuffs = 14, kPatternSnowClumps = 15, kPatternSnowGrain = 16, kPatternSnowWarp = 17,
-          kPatternSnowWaves = 18, kPatternSnowRipple = 19, kPatternTillLumps = 20, kPatternLeaves = 21,
+          kPatternSnowLumps = 14, kPatternSnowRipples = 15, kPatternSnowGrain = 16, kPatternSpare17 = 17,
+          kPatternSpare18 = 18, kPatternSpare19 = 19, kPatternTillLumps = 20, kPatternLeaves = 21,
           kPatternLeavesB = 22;
 
 // wp (the shader's world position: the wrapped camera plus the pixel's offset) times pattern k's
@@ -870,91 +872,163 @@ vec2 RutStatsAt(vec3 p)
     return MarkStatsNear(t) * (smoothstep(0.0, MarkBlend(), inNear) * u_marks);
 }
 
-// Puffs of fresh snow (u_snowPuffs: round soft clumps of many sizes, overlapping), pattern k over the
-// ground (placed by PatternPos, as the dirt's are: from the wrapped camera they jumped every 64
-// units as you rode): its slopes (xy) and how deep in a crease between clumps this is (z).
-vec3 SnowPuffs(vec3 wp, vec3 dwx, vec3 dwy, int k, vec2 shift)
+// Value noise over the ground on a stretched lattice: pattern k's position turned onto the rows r0 and r1
+// (whole numbers, so the camera's whole part of the phase stays whole - stretched any other way, it would
+// jump as the camera wraps). x: its value (0..1); yz: its slope over the world's x and z, a game unit.
+vec3 PlaneNoise(vec2 q, vec2 w, float freq, vec2 r0, vec2 r1, float layer)
 {
-    float s = u_freq[k];
-    vec4 t = textureGrad(u_snowPuffs, PatternPos(wp, k).xz + shift, dwx.xz * s, dwy.xz * s);
-    return vec3(t.rg * 2.0 - 1.0, 1.0 - smoothstep(0.12, 0.45, t.b));
+    vec2 s = vec2(dot(q, r0), dot(q, r1));
+    vec2 i = floor(s) + vec2(dot(w, r0), dot(w, r1)), f = fract(s);
+    vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+    float a = Hash13(vec3(i, layer)), b = Hash13(vec3(i + vec2(1.0, 0.0), layer));
+    float c = Hash13(vec3(i + vec2(0.0, 1.0), layer)), d = Hash13(vec3(i + vec2(1.0, 1.0), layer));
+    float e = a - b - c + d;
+    vec2 g = du * vec2(b - a + e * u.y, c - a + e * u.x);
+    return vec3(a + (b - a) * u.x + (c - a) * u.y + e * u.x * u.y, (r0 * g.x + r1 * g.y) * freq);
+}
+// (Over the ground: the world's x and z.)
+vec3 StretchedNoise(vec3 wp, int k, vec2 r0, vec2 r1, float layer)
+{
+    return PlaneNoise(PatternPos(wp, k).xz, u_phaseI[k].xz, u_freq[k], r0, r1, layer);
+}
+// The same over any surface, triplanar (wts: how much each of the world's planes faces it - x, y, z): x its
+// value, yzw its slope in the world. A steep face reads the planes it faces rather than the ground's,
+// which, seen down it, stretched the pattern into streaks.
+vec4 SurfaceNoise(vec3 wp, int k, vec2 r0, vec2 r1, float layer, vec3 wts)
+{
+    vec3 q = PatternPos(wp, k), w = u_phaseI[k];
+    vec3 t = PlaneNoise(q.xz, w.xz, u_freq[k], r0, r1, layer);
+    vec4 r = vec4(t.x, t.y, 0.0, t.z) * wts.y;
+    if (wts.y < 0.98) {
+        vec3 sx = PlaneNoise(q.zy, w.zy, u_freq[k], r0, r1, layer);  // (facing x: its z and y)
+        vec3 sz = PlaneNoise(q.xy, w.xy, u_freq[k], r0, r1, layer);  // (facing z: its x and y)
+        r += vec4(sx.x, 0.0, sx.z, sx.y) * wts.x + vec4(sz.x, sz.y, sz.z, 0.0) * wts.z;
+    }
+    return r;
 }
 
-// The snow's own relief, as a normal to light it by: ripples the wind laid across it (about every
-// 35 cm, wavering, faint), and its puffs at two sizes (clumps about 20 cm across, and finer ones up
-// close). crease: how deep in the creases between them this is; grain: its fine powdery grain up
-// close (-0.5..0.5). Faded flat into the distance, where it would only shimmer.
-vec3 SnowNormal(vec3 n, vec3 wp, vec3 dwx, vec3 dwy, float z, out float crease, out float grain)
+// Snow on what isn't the track's terrain - the land round it, a roof (WEATHER): how much (0..1). Only what was
+// drawn solid before anything see-through (not a tree, a bush), what faces up (not a wall, a banner), and
+// never a bike or a rider (a ball round each one drawn: u_riderSpots) nor anything right by the camera
+// (your own bike, in first person).
+float SnowOnScenery(vec3 p, vec3 nWorld, float d)
 {
-    crease = 0.0;
-    grain = 0.0;
-    // (World x and z across the ground, as every ground pattern's .xz: placed by PatternPos.)
-    vec3 ax = vec3(1.0, 0.0, 0.0), az = vec3(0.0, 0.0, 1.0);
-    float fade = 1.0 - smoothstep(15.0, 50.0, z / u_metre);
-    if (fade <= 0.0)
-        return n;
-    // The ripples: across (4, 3)/5, so the camera's whole part of their phase is a whole number of them.
-    vec2 across = vec2(0.8, 0.6);
-    float warp = PatternNoise(wp, kPatternSnowWarp) * 6.0;
-    float strength = 0.4 + 0.6 * PatternNoise(wp, kPatternSnowWaves);
-    float ripple = dot(PatternPos(wp, kPatternSnowRipple).xz, vec2(4.0, 3.0));
-    vec2 slope = across * (cos(6.2831853 * ripple + warp) * 0.03 * strength);
-    float near = 1.0 - smoothstep(4.0, 14.0, z / u_metre);
-    // (Softer further out, where the same mounds over and over read as a pattern.)
-    float far = 1.0 - 0.6 * smoothstep(6.0, 25.0, z / u_metre);
-    vec3 big = SnowPuffs(wp, dwx, dwy, kPatternSnowPuffs, vec2(0.0));     // soft pillows ~half a metre across
-    vec3 small = SnowPuffs(wp, dwx, dwy, kPatternSnowClumps, vec2(0.37, 0.71));  // and smaller clumps on them, ~12 cm
-    slope += (big.xy * 0.33 + small.xy * 0.12 * near) * far;
-    crease = (big.z * 0.18 + small.z * 0.05 * near) * fade * far;
-    // Its powdery grain up close (the detail texture's fine tone, small: never dashes or glints).
-    float sg = u_freq[kPatternSnowGrain];
-    grain = (textureGrad(u_detail, PatternPos(wp, kPatternSnowGrain).xz, dwx.xz * sg, dwy.xz * sg).a - 0.5) *
-            (1.0 - smoothstep(3.0, 10.0, z / u_metre));
-    slope *= fade;
-    return normalize(n - ax * slope.x - az * slope.y);
+    float up = smoothstep(0.45, 0.75, dot(nWorld, u_up));
+    if (up <= 0.0)
+        return 0.0;
+    if (u_seeShotOn > 0.5 && abs(d - textureLod(u_seeDepth, v_uv, 0.0).r) > 1e-7)
+        return 0.0;
+    up *= smoothstep(2.5 * u_metre, 4.0 * u_metre, length(p));
+    for (int i = 0; i < u_riderSpotCount; ++i) {
+        vec4 s = u_riderSpots[i];
+        up *= smoothstep(s.w, 1.25 * s.w, length(p - s.xyz));
+    }
+    return up;
 }
 
-// Snow on the ground (WEATHER): a soft white, a little blue in it (not a glaring one: it was hard on
-// the eyes), thinner on steep slopes and in drifts that come and go over the ground, in puffs - its
-// clumps lit by the sun (the faces turned from it a little bluer: the sky lights them), the creases
-// between them shaded and bluer still. The ground's own shading (its baked light: the shadows of
-// trees) carries over gently. A rut through it is laid out by how deep it was dug: packed snow where
-// a tire only pressed it, grey slush deeper, where snow and dirt were churned together, and the wet
-// dirt itself at the bottom; along its edges, a lip of the snow it pushed aside. cover: how much of
-// this is snow (for the cold blue of its shadows, after the lighting).
-vec3 Snow(vec3 c, vec3 wp, vec3 dwx, vec3 dwy, vec3 n, vec3 nb, float z, float ground, vec2 rut, out float cover)
+// Snow on the ground (WEATHER): white, a little blue in it, with the fine texture the wind gives it up close -
+// soft lumps (~30 cm) and small ripples over them (~8 cm across, a few times as long), lit by the sun and
+// faded before they'd shimmer (never long lines across the track) - and its powdery grain; its slopes plainly
+// shaded (a jump's face turned from the sun grey-blue). How much (u_snowAmount) is how much of the ground it
+// covers, all over alike: lower, it breaks up into patches with the dirt between (fewest on steep faces), each
+// patch still solid snow, its edges broken up finely - never the snow made see-through. A rut through it goes
+// by how deep it was dug: packed snow where a tire only pressed it, its walls in their own blue-grey shade with
+// slush, the dark wet dirt at the bottom (darker the deeper the snow, u_snowDepth - deeper snow also has
+// crisper edges); along its edges a lip of snow pushed aside. cover: how much of this is snow (for the cold
+// blue of its shadows, after the lighting).
+vec3 Snow(vec3 c, vec3 p, vec3 wp, vec3 dwx, vec3 dwy, vec3 n, vec3 nb, float z, float ground, vec2 rut, out float cover)
 {
+    float deep = u_snowDepth;
+    float a = u_snow * u_snowAmount;
     float upright = smoothstep(0.15, 0.55, dot(n, u_up));
-    float drifts = PatternNoise(wp, kPatternDrifts) * 0.65 + PatternNoise(wp, kPatternDriftsFine) * 0.35;
-    // (Depth by the amount: thin only near walls or at low amounts. 75% = as made.)
-    float amount = u_snow * u_snowAmount / 0.75;
-    float depth = amount * (0.45 + 0.55 * upright) * (0.7 + 0.6 * drifts);
-    float settled = smoothstep(0.12, 0.4, depth);
-    // Shaded by the ground's broad shape alone (from the game's picture, its dirt showed through).
-    float sunW = 0.6 * (1.0 - 0.5 * u_overcast);
+    // The drifts over the ground (a few metres, and ~60 cm on them): with their slope, so a patch's edge can
+    // be kept sharp however slowly they change (see below).
+    vec3 d1 = StretchedNoise(wp, kPatternDrifts, vec2(1.0, 0.0), vec2(0.0, 1.0), 11.0);
+    vec3 d2 = StretchedNoise(wp, kPatternDriftsFine, vec2(1.0, 0.0), vec2(0.0, 1.0), 12.0);
+    float drifts = d1.x * 0.65 + d2.x * 0.35;
+    float driftSlope = length(d1.yz * 0.65 + d2.yz * 0.35);  // (a game unit)
+    // Its texture: the lumps (10 times their pattern's frequency both ways) and the ripples on them (25 times
+    // across, 10 along (4, 3)/5), each faded as it comes down to a pixel across.
+    // (On a steep face, read along the face itself - SurfaceNoise.)
+    vec3 wts = pow(abs(n), vec3(4.0));
+    wts /= wts.x + wts.y + wts.z;
+    float px = max(length(dwx), length(dwy));
+    float fl = 10.0 * u_freq[kPatternSnowLumps], fr = 25.0 * u_freq[kPatternSnowRipples];
+    vec4 lumps = SurfaceNoise(wp, kPatternSnowLumps, vec2(10.0, 0.0), vec2(0.0, 10.0), 3.1, wts);
+    vec4 ripples = SurfaceNoise(wp, kPatternSnowRipples, vec2(-15.0, 20.0), vec2(8.0, 6.0), 5.7, wts);
+    float seenL = 1.0 - smoothstep(0.15, 0.4, px * fl), seenR = 1.0 - smoothstep(0.12, 0.35, px * fr);
+    seenL *= 1.0 - smoothstep(8.0 * u_metre, 20.0 * u_metre, z);  // (further, they read as blotches)
+    // (Its slope laid along the surface itself - on a berm's face too.)
+    vec3 tilt = lumps.yzw / fl * 0.07 * seenL + ripples.yzw / fr * 0.16 * seenR;
+    vec3 ns = normalize(n - (tilt - n * dot(tilt, n)));
+    // Its grain: from above, and on a steep face along the side it faces most.
+    float sg = u_freq[kPatternSnowGrain];
+    float nearGrain = 1.0 - smoothstep(3.0 * u_metre, 10.0 * u_metre, z);
+    vec3 gq = PatternPos(wp, kPatternSnowGrain);
+    float grainRaw = textureGrad(u_detail, gq.xz, dwx.xz * sg, dwy.xz * sg).a;
+    if (wts.y < 0.98) {
+        bool facesX = wts.x > wts.z;
+        vec2 sq = facesX ? gq.zy : gq.xy, sx = facesX ? dwx.zy : dwx.xy, sy = facesX ? dwy.zy : dwy.xy;
+        grainRaw = mix(textureGrad(u_detail, sq + vec2(0.37, 0.61), sx * sg, sy * sg).a, grainRaw, wts.y);
+    }
+    float grain = (grainRaw - 0.5) * nearGrain;
+    // Lit: the ground's broad shape by the sun (more of it than the overcast's own light, so a slope reads)
+    // and by the sky - less of it on a steep face, whatever the sun does; its texture on that. Turned away,
+    // bluer (the sky lights it).
+    const float sunW = 0.5;
     float flatL = 1.0 - sunW + sunW * max(dot(u_up, u_lightWorld), 0.0);
-    float shading = clamp((1.0 - sunW + sunW * max(dot(nb, u_lightWorld), 0.0)) / max(flatL, 0.2), 0.6, 1.08);
-    float crease, grain;
-    vec3 ns = SnowNormal(n, wp, dwx, dwy, z, crease, grain);
-    float before = max(dot(n, u_lightWorld), 0.0) * 0.7 + 0.4;
-    float after = max(dot(ns, u_lightWorld), 0.0) * 0.7 + 0.4;
-    float relief = clamp(after / before, 0.6, 1.25);
-    vec3 fresh = vec3(0.66, 0.70, 0.76) * (0.95 + 0.05 * PatternNoise(wp, kPatternSnow));
-    fresh *= mix(vec3(0.84, 0.92, 1.1), vec3(1.0), smoothstep(0.7, 1.02, shading * relief));  // turned away: bluer
-    fresh *= mix(vec3(1.0), vec3(0.8, 0.85, 0.93), crease);
-    fresh *= 1.0 + 0.12 * grain;
-    vec3 snow = fresh * shading * relief;  // (no glints: they read as dashes)
-    // The rut, by how deep it is.
+    float upB = clamp(dot(nb, u_up), 0.0, 1.0);
+    float sky = upB * upB;
+    float shading = clamp((1.0 - sunW + sunW * max(dot(nb, u_lightWorld), 0.0)) / max(flatL, 0.2) * (0.65 + 0.35 * sky),
+                          0.5, 1.15);
+    // (The texture lit from low, ~35 degrees off the surface itself, the sun's way round along it: lit from high
+    // or by an overcast sky, a texture this fine hardly showed at all. Off the surface, not the world's level: lit
+    // from a fixed low light, a berm's face turned from it had its texture blown up into bands.)
+    vec3 along = u_lightWorld - n * dot(u_lightWorld, n);
+    along = dot(along, along) > 1e-4 ? normalize(along) : normalize(cross(n, vec3(0.0, 0.0, 1.0)) + vec3(1e-4));
+    vec3 low = normalize(along * 0.82 + n * 0.57);
+    float relief = clamp((max(dot(ns, low), 0.0) * 0.8 + 0.3) / 0.756, 0.7, 1.3) * (1.0 + 0.04 * (lumps.x - 0.5) * seenL);
+    vec3 fresh = vec3(0.72, 0.75, 0.81) * (1.0 + 0.1 * grain);
+    fresh *= mix(vec3(0.8, 0.88, 1.08), vec3(1.0), smoothstep(0.6, 1.0, shading * relief));
+    vec3 snow = fresh * shading * relief;
+    // Where it lies: covered where the drifts are over the amount's edge (75% all the flat ground, steep faces
+    // bare in places; 100% all of it; lower, patches spread all over), fewer on steep faces. Each patch solid
+    // snow to its edge, the edge wiggled ~35 cm by its texture - measured along the ground by the drifts' slope
+    // (by the field alone, slow as it changes, an edge faded out over metres: snow that looked see-through).
+    float field = drifts + ((lumps.x - 0.5) * 0.7 + (ripples.x - 0.5) * 0.3) * driftSlope * 0.35 * u_metre -
+                  0.3 * (1.0 - upright);
+    // (The edge for a share of the ground bare - the drifts' values aren't spread evenly, mostly near the
+    // middle: their spread measured, this fits it - so the amount is how much is covered, evenly: 50% about
+    // two thirds of it, 25% a third. From 70% all the flat ground; on to 100%, the steep faces too.)
+    float bareShare = 1.0 - min(a / 0.7, 1.0), b5 = bareShare - 0.5;
+    float edge = a <= 0.7 ? 0.5 + b5 * 0.42 + b5 * b5 * b5 * 1.1 : mix(0.15, -0.5, (a - 0.7) / 0.3);
+    // How far inside the patch's edge this is (m: by the drifts' slope; - outside it). Solid inside, with a
+    // narrow soft edge; outside, a fringe where it thins out to specks of snow on the dirt, fewer further out
+    // (~60 cm: wider for thin snow).
+    float inside = (field - edge) / (max(driftSlope, 1e-6) * u_metre);
+    float soft = max(mix(0.12, 0.04, deep), px / u_metre);
+    float core = smoothstep(-soft, soft, inside);
+    float t = clamp(1.0 + inside / mix(0.8, 0.4, deep), 0.0, 1.0);
+    float density = t * t;  // (thinning out fast from the edge)
+    // Up close each speck is snow or dirt (the grain pulled apart, so it's specks, not a grey wash), the outer
+    // ones faded a little; further off, too small to see one by one, an even fade by how many there are.
+    float speck = clamp((grainRaw - 0.5) * 3.0 + 0.5, 0.0, 1.0) * 0.7 + mix(0.5, ripples.x, seenR) * 0.3;
+    float specks = mix(density * 0.8, smoothstep(1.0 - density, 1.08 - density, speck) * (0.55 + 0.4 * density), nearGrain);
+    float settled = max(core, specks) * smoothstep(0.0, 0.03, a);
+    // The dirt under it, damp; a rut's floor wet and dark.
+    vec3 wet = c * mix(1.0, 0.68, min(a / 0.75, 1.0)) * mix(1.0, 0.88, deep);
+    vec3 floorDirt = c * mix(0.5, 0.24, deep);
     float m = rut.x, lip = clamp(rut.y - rut.x, 0.0, 1.0);
-    float pressed = smoothstep(0.03, 0.2, m), slushy = smoothstep(0.15, 0.5, m), bare = smoothstep(0.45, 0.85, m);
-    vec3 wet = c * mix(1.0, 0.62, min(amount, 1.0));  // the dirt under it, damp
-    vec3 slush = mix(vec3(Luma(snow)) * vec3(0.95, 0.96, 0.99) * 0.55, wet, 0.45);
-    vec3 col = mix(snow, snow * vec3(0.88, 0.89, 0.9), pressed);  // pressed: duller, a little darker
-    col = mix(col, slush, slushy);
-    col = mix(col, wet, bare * 0.85);
-    col = mix(col, snow * 1.06, lip * (1.0 - slushy) * 0.8);  // the snow pushed aside, fresh and lit
-    cover = settled * (1.0 - slushy) * ground;
-    return mix(c, mix(wet, col, settled), ground);
+    float pressed = smoothstep(0.03, 0.18, m);
+    float wall = smoothstep(0.1, mix(0.3, 0.42, deep), m);
+    float bare = smoothstep(mix(0.28, 0.4, deep), mix(0.55, 0.7, deep), m);
+    vec3 col = mix(snow, snow * vec3(0.84, 0.87, 0.92), pressed);  // packed: duller, greyer
+    col = mix(col, mix(snow * vec3(0.58, 0.63, 0.72), wet, 0.3), wall);  // its walls, in their own shade
+    col = mix(col, snow * 1.07, lip * (1.0 - wall) * 0.8);  // the snow pushed aside, fresh and lit
+    vec3 under = mix(wet, floorDirt, bare);
+    col = mix(col, under, bare);
+    cover = settled * (1.0 - wall) * ground;
+    return mix(c, mix(under, col, settled), ground);
 }
 
 
@@ -1681,9 +1755,13 @@ void main()
             }
             // (Snow on what this pixel shows of the ground: where a groove was dug, its floor - so a rut
             // that is dug into the ground also shows the dirt through the snow.)
-            if (u_snow > 0.0 && ground > 0.001)
-                c = Snow(c, wpD, dwx, dwy, nFloor, normalize(u_viewToWorld * BroadNormal(v_uv, p, nView)), z, ground,
-                         u_marks > 0.0 ? RutStatsAt(pD) : vec2(0.0), snowCover);
+            // (And on the land round the track, and roofs: not the terrain, but the snow lies there too.)
+            float snowGround = ground;
+            if (u_snow > 0.0 && ground < 0.999)
+                snowGround = max(ground, SnowOnScenery(p, nWorld, d));
+            if (u_snow > 0.0 && snowGround > 0.001)
+                c = Snow(c, pD, wpD, dwx, dwy, nFloor, normalize(u_viewToWorld * BroadNormal(v_uv, p, nView)), z, snowGround,
+                         u_marks > 0.0 && ground > 0.5 ? RutStatsAt(pD) : vec2(0.0), snowCover);
             // (Autumn: the fallen leaves, on the ground and in the ruts' floors, fewer there.)
             if (u_leaves > 0.0 && ground > 0.001)
                 c = Leaves(c, wpD, dwxD, dwyD, normalize(u_viewToWorld * BroadNormal(v_uv, p, nView)), ground,

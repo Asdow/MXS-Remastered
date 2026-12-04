@@ -1379,6 +1379,26 @@ void Frame(bool on, const double* own, double now, double metre)
         const double angle = now * 10.0 * s.metre / circle[2];
         Recorded(99, circle[0] + circle[2] * std::cos(angle), circle[1] + circle[2] * std::sin(angle), now);
     }
+    // (Tests: MXCAM_TEST_TILL_LINE="x0,z0,x1,z1" (world, game units): another rider down that line, all of it
+    // told every half second, as the recording would tell of one riding it over and over.)
+    static double line[5] = { 0, 0, 0, 0, -1 };
+    if (line[4] < 0) {
+        line[4] = 0;
+        char text[128] = "";
+        if (GetEnvironmentVariableA("MXCAM_TEST_TILL_LINE", text, sizeof text) > 0 &&
+            sscanf_s(text, "%lf,%lf,%lf,%lf", &line[0], &line[1], &line[2], &line[3]) == 4)
+            line[4] = 1;
+    }
+    static double lineAt = -1e9;
+    if (line[4] > 0 && now - lineAt >= 0.5) {
+        lineAt = now;
+        const double length = std::hypot(line[2] - line[0], line[3] - line[1]);
+        const int steps = std::max(1, static_cast<int>(length / s.metre));
+        for (int k = 0; k <= steps; ++k) {
+            const double f = static_cast<double>(k) / steps;
+            Recorded(98, line[0] + (line[2] - line[0]) * f, line[1] + (line[3] - line[1]) * f, now + 0.1 * f);
+        }
+    }
     // (Tests: what's learnt, written every second as F11 writes it.)
     static double reportedAt = now;
     if (TestWorld() > 0 && now - reportedAt > 1.0) {

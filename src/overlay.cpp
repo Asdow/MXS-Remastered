@@ -2324,9 +2324,13 @@ const RowDef kRows[] = {
               "as the strike was far (about 3 seconds a kilometre); close by it's sharper and louder, far "
               "off deeper and softer. Played beside the game's own sound."),
     Slider(kTabWeather, "SNOW",           "Snow amount",               &Config::snowAmount,       0.0,   1.0,   0.01,   100.0,  0, "%", "Bare")
-        .Help("How much snow lies on the ground. Lower, it thins to a dusting with the dirt showing "
-              "through, on the steep faces and between the drifts first; at 100% everything is white, "
-              "the steep faces too. At 0% the track is bare dirt."),
+        .Help("How much of the ground the snow covers, all over alike. Lower, it breaks up into patches "
+              "of snow with the dirt between them (the steep faces bare first); at 75% nearly everything "
+              "is white, at 100% the steep faces too. At 0% the track is bare dirt."),
+    Slider(kTabWeather, nullptr,          "Snow depth",                &Config::snowDepth,        0.0,   1.0,   0.01,   100.0,  0, "%", "Dusting")
+        .Help("How deep the snow lies. Low: a thin layer with soft edges, the ruts showing dirt quickly. "
+              "High: deep snow with crisp edges - the ruts are dug deeper, dark dirt at the bottom between "
+              "walls of snow."),
     Slider(kTabWeather, nullptr,          "Snowfall",                  &Config::snowfall,         0.0,   1.0,   0.01,   100.0,  0, "%", "Off")
         .Help("How heavily it snows: flakes falling all around you (they fly past as you ride), and "
               "the haze they make in the distance. Off keeps the snow on the ground and nothing falling."),
@@ -3075,7 +3079,7 @@ bool WeatherRowHidden(const RowDef& def, const Config& cfg)
                          def.number == &Config::lightning || def.number == &Config::lightningSound ||
                          def.number == &Config::rainSound || def.number == &Config::screenDrops ||
                          def.number == &Config::waterSpray;
-    const bool snowRow = def.number == &Config::snowAmount || def.number == &Config::snowfall || def.number == &Config::snowWind || def.number == &Config::snowSound ||
+    const bool snowRow = def.number == &Config::snowAmount || def.number == &Config::snowDepth || def.number == &Config::snowfall || def.number == &Config::snowWind || def.number == &Config::snowSound ||
                          def.number == &Config::snowTires;
     const bool autumnRow = def.number == &Config::leafAmount || def.number == &Config::leafFall ||
                            def.number == &Config::leafWind || def.number == &Config::leafRoost;

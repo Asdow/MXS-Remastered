@@ -382,7 +382,9 @@ int main(int argc, char** argv)
     else if (mode == "snowground")  // the snow on the ground alone, nothing falling (frames to compare: MXCAM_TEST_CAM_X)
         settings = base + "[Weather]\nSnow=1\nSnowfall=0\nWind=0\nSnowSound=0\nSnowTires=0\n" +
                    (getenv("MXCAM_TEST_SNOW_AMOUNT") ? "SnowAmount=" + std::string(getenv("MXCAM_TEST_SNOW_AMOUNT")) + "\n"
-                                                     : std::string());
+                                                     : std::string()) +
+                   (getenv("MXCAM_TEST_SNOW_DEPTH") ? "SnowDepth=" + std::string(getenv("MXCAM_TEST_SNOW_DEPTH")) + "\n"
+                                                    : std::string());
     else if (mode == "crowd" || mode == "crowdstream" || mode == "crowdperf" || mode == "crowdtex" || mode == "crowdtexperf" || mode == "crowdfar" ||
              mode == "fewfar")  // a crowd at dusk (its haze goes by its own distance)
         settings = base.replace(base.find("TimeOfDay=-1"), 12, "TimeOfDay=17.6");
@@ -603,7 +605,22 @@ int main(int argc, char** argv)
 
     printf("postfx test, mode '%s'\n", mode.c_str());
     // The terrain: like MX Simulator's, patches of one unit mesh placed by u_meshoffset / u_meshscale.
-    const GLuint terrain = Build(
+    // (MXCAM_TEST_TRACK=1: a dirt track down the view - a darker racing line, grass either side - over a
+    // jump ahead, drawn in small patches so it has its shape. To look at the snow on.)
+    static const bool testTrack = getenv("MXCAM_TEST_TRACK") != nullptr;
+    static const char* const kTrackVertex =
+        "attribute vec2 a_corner;\n"
+        "uniform mat4 u_modelview; uniform mat4 u_projection; uniform float u_heights;\n"
+        "uniform vec2 u_meshoffset; uniform float u_meshscale;\n"
+        "varying vec2 v_p;\n"
+        "void main() {\n"
+        "    vec2 p = u_meshoffset + a_corner * u_meshscale;\n"
+        "    float up = smoothstep(-22.0, -40.0, p.y), down = smoothstep(-48.0, -66.0, p.y);\n"
+        "    float h = 7.0 * (up - down) * (1.0 - smoothstep(18.0, 30.0, abs(p.x))) + 4.0 * smoothstep(8.0, 12.0, p.x) * (1.0 - up);\n"
+        "    v_p = p;\n"
+        "    gl_Position = u_projection * u_modelview * vec4(p.x, u_heights + h, p.y, 1.0);\n"
+        "}\n";
+    const GLuint terrain = Build(testTrack ? kTrackVertex :
         "attribute vec2 a_corner;\n"
         "uniform mat4 u_modelview; uniform mat4 u_projection; uniform float u_heights;\n"
         "uniform vec2 u_meshoffset; uniform float u_meshscale;\n"
@@ -614,6 +631,21 @@ int main(int argc, char** argv)
         // (MXCAM_TEST_GROUND="r,g,b" 0-255: the ground another colour, a real track's dirt or sand.)
         [] {
             static std::string source = "void main() { gl_FragColor = vec4(0.45, 0.36, 0.27, 1.0); }";
+            if (testTrack)
+                source =
+                         "varying vec2 v_p;\n"
+                         "float H(vec2 q) { return fract(sin(dot(q, vec2(12.9898, 78.233))) * 43758.5453); }\n"
+                         "float N(vec2 q) { vec2 i = floor(q), f = fract(q); f = f * f * (3.0 - 2.0 * f);\n"
+                         "  return mix(mix(H(i), H(i + vec2(1.0, 0.0)), f.x), mix(H(i + vec2(0.0, 1.0)), H(i + vec2(1.0, 1.0)), f.x), f.y); }\n"
+                         "void main() {\n"
+                         "  float x = v_p.x + 3.0 * sin(v_p.y * 0.05);\n"
+                         "  float blot = N(v_p * 0.35) * 0.6 + N(v_p * 1.3) * 0.4;\n"
+                         "  vec3 dirt = vec3(0.47, 0.37, 0.27) * (0.85 + 0.3 * blot);\n"
+                         "  float line = 1.0 - smoothstep(2.0, 5.0, abs(x - 1.5 + 2.0 * N(v_p * 0.08)));\n"
+                         "  dirt = mix(dirt, vec3(0.30, 0.22, 0.15) * (0.8 + 0.4 * blot), line * 0.85);\n"
+                         "  vec3 grass = vec3(0.24, 0.31, 0.13) * (0.8 + 0.4 * blot);\n"
+                         "  gl_FragColor = vec4(mix(dirt, grass, smoothstep(13.0, 16.0, abs(x))), 1.0);\n"
+                         "}\n";
             if (const char* ground = getenv("MXCAM_TEST_GROUND")) {
                 float rgb[3] = { 115, 92, 69 };
                 char* at = const_cast<char*>(ground);
@@ -1217,11 +1249,13 @@ int main(int argc, char** argv)
         gl.UniformMatrix4fv(tMv, 1, GL_FALSE, view);
         gl.UniformMatrix4fv(tProj, 1, GL_FALSE, projection);
         gl.BindVertexArray(arrays[0]);
-        for (int z = -4; z < 4; ++z) {
-            for (int x = -4; x < 4; ++x) {
-                const float offset[2] = { x * 25.0f, z * 25.0f };
+        const int cells = testTrack ? 50 : 4;
+        const float cell = testTrack ? 4.0f : 25.0f;
+        for (int z = -cells; z < cells; ++z) {
+            for (int x = -cells; x < cells; ++x) {
+                const float offset[2] = { x * cell, z * cell };
                 gl.Uniform2fv(tOffset, 1, offset);
-                gl.Uniform1f(tScale, 25.0f);
+                gl.Uniform1f(tScale, cell);
                 p_glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
             }
         }
@@ -2064,7 +2098,8 @@ int main(int argc, char** argv)
             p_glReadPixels(0, 0, W, H, GL_RGB, GL_UNSIGNED_BYTE, rgbBefore.data());
         }
         const bool captureFrame =
-            frameIndex == (gamerTags || hideHud || headShadow || rival || stadiumSwap || roostRun || riderFar || (rearHidden && !gateBox) ? frames - 1 : 11);
+            frameIndex == (gamerTags || hideHud || headShadow || rival || stadiumSwap || roostRun || riderFar || (rearHidden && !gateBox) ||
+                           getenv("MXCAM_TEST_SECONDS") ? frames - 1 : 11);
         if (captureFrame) {
             p_glFinish();
             p_glReadBuffer(GL_BACK);
