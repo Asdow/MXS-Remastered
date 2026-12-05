@@ -1,6 +1,6 @@
 # MXS Remastered: MX Simulator Dynamic First Person Camera Mod and Shaders upgrade for MX Simulator
 
-Open source and purely OpenGL based.
+Purely OpenGL based.
 
 **Discord:** [discord.gg/fnaDTvdgrP](https://discord.gg/fnaDTvdgrP)
 

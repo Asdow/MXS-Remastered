@@ -539,7 +539,9 @@ void SetHeights(std::vector<float> field, int width, int height, double low, dou
     }
     if (start) {
         std::thread worker([] {
+#ifdef _WIN32
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#endif
             Work();
         });
         worker.detach();
