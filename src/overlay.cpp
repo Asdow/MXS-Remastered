@@ -486,6 +486,119 @@ AtlasImage   g_makerLogo[13];
 constexpr float kMakerLogoHeight = 26.0f;  // (a box's height in the atlas: drawn 17 x the board's size, kept sharp bigger)
 AtlasImage   g_makerLogoBig[13];           // (the popups' copy: drawn 29 x their size - from the small one, blurred)
 constexpr float kMakerLogoBigHeight = 72.0f;
+// The standings' FINAL LAP (FinalLapWords): its letters' fill and, apart, the outline round them - drawn
+// separately, so the fill can flash while the outline stays. Made large from the board's own face (Oswald),
+// so it's sharp at the card's size. (Not made: the card draws the board's glyphs instead, flashing whole.)
+AtlasImage g_finalLapFill, g_finalLapRing;
+float      g_finalLapInk = 0;  // (its capitals' height there, texels)
+constexpr float kFinalLapInk = 84.0f;  // (its capitals' height in the atlas)
+
+// A word's mask, inkH texels tall (its capitals' ink), padded round by its outline: fill (0..255) and the ring
+// round it (ring texels wide, soft edged - the fill grown by it, less the fill). False: not made here.
+bool MakeWordMasks(const char* text, int inkH, int ring, std::vector<uint8_t>& fill, std::vector<uint8_t>& edge, int& W, int& H)
+{
+#ifdef _WIN32
+    if (inkH < 8)
+        return false;
+    // Drawn by GDI 4 times over its size (the em a little over the capitals' height), white on black.
+    const int em = inkH * 4 * 7 / 5;
+    std::wstring wide;
+    for (const char* c = text; *c; ++c)
+        wide += static_cast<wchar_t>(static_cast<unsigned char>(*c));
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc)
+        return false;
+    HFONT font = CreateFontW(-em, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Oswald");
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, wide.c_str(), static_cast<int>(wide.size()), &size);
+    const int bw = size.cx + em / 2, bh = size.cy + em / 4;
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof info.bmiHeader;
+    info.bmiHeader.biWidth = bw;
+    info.bmiHeader.biHeight = -bh;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bitmap = bw > 0 && bh > 0 ? CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    bool made = false;
+    if (bitmap && bits) {
+        HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+        memset(bits, 0, static_cast<size_t>(bw) * bh * 4);
+        SetTextColor(dc, RGB(255, 255, 255));
+        SetBkMode(dc, TRANSPARENT);
+        TextOutW(dc, em / 4, em / 8, wide.c_str(), static_cast<int>(wide.size()));
+        GdiFlush();
+        const uint8_t* px = static_cast<const uint8_t*>(bits);
+        const auto At = [&](int sx, int sy) { return px[(static_cast<size_t>(sy) * bw + sx) * 4 + 2]; };
+        int x0 = bw, x1 = -1, y0 = bh, y1 = -1;
+        for (int sy = 0; sy < bh; ++sy)
+            for (int sx = 0; sx < bw; ++sx)
+                if (At(sx, sy) > 64) {
+                    x0 = std::min(x0, sx);
+                    x1 = std::max(x1, sx);
+                    y0 = std::min(y0, sy);
+                    y1 = std::max(y1, sy);
+                }
+        if (x1 > x0 && y1 > y0) {
+            // Shrunk to inkH tall, each texel the average of what it covers.
+            const double f = static_cast<double>(y1 - y0 + 1) / inkH;
+            const int iw = static_cast<int>(std::ceil((x1 - x0 + 1) / f));
+            const int pad = ring + 2;
+            W = iw + 2 * pad;
+            H = inkH + 2 * pad;
+            fill.assign(static_cast<size_t>(W) * H, 0);
+            for (int oy = 0; oy < inkH; ++oy) {
+                const int sy0 = y0 + static_cast<int>(oy * f), sy1 = std::min(bh, y0 + static_cast<int>(std::ceil((oy + 1) * f)));
+                for (int ox = 0; ox < iw; ++ox) {
+                    const int sx0 = x0 + static_cast<int>(ox * f), sx1 = std::min(bw, x0 + static_cast<int>(std::ceil((ox + 1) * f)));
+                    int sum = 0, n = 0;
+                    for (int sy = sy0; sy < sy1; ++sy)
+                        for (int sx = sx0; sx < sx1; ++sx) {
+                            sum += At(sx, sy);
+                            ++n;
+                        }
+                    fill[static_cast<size_t>(oy + pad) * W + ox + pad] = static_cast<uint8_t>(n ? (sum + n / 2) / n : 0);
+                }
+            }
+            // The ring: the fill grown by ring texels (a soft-edged disc), less the fill itself.
+            edge.assign(fill.size(), 0);
+            const int R = ring + 1;
+            for (int yy = 0; yy < H; ++yy)
+                for (int xx = 0; xx < W; ++xx) {
+                    float best = 0.0f;
+                    for (int dy = -R; dy <= R; ++dy) {
+                        const int sy = yy + dy;
+                        if (sy < 0 || sy >= H)
+                            continue;
+                        for (int dx = -R; dx <= R; ++dx) {
+                            const int sx = xx + dx;
+                            if (sx < 0 || sx >= W)
+                                continue;
+                            const float wgt = Clamp(ring + 0.5f - std::sqrt(static_cast<float>(dx * dx + dy * dy)), 0.0f, 1.0f);
+                            best = std::max(best, wgt * fill[static_cast<size_t>(sy) * W + sx]);
+                        }
+                    }
+                    const float own = fill[static_cast<size_t>(yy) * W + xx];
+                    edge[static_cast<size_t>(yy) * W + xx] = static_cast<uint8_t>(Clamp(best - own, 0.0f, 255.0f) + 0.5f);
+                }
+            made = true;
+        }
+        SelectObject(dc, oldBitmap);
+    }
+    if (bitmap)
+        DeleteObject(bitmap);
+    SelectObject(dc, oldFont);
+    DeleteObject(font);
+    DeleteDC(dc);
+    return made;
+#else
+    (void)text; (void)inkH; (void)ring; (void)fill; (void)edge; (void)W; (void)H;
+    return false;
+#endif
+}
 
 void PlaceImage(const DecodedImage& img, std::vector<uint8_t>& atlas, int x, int y, int w, int h)
 {
@@ -989,6 +1102,46 @@ bool BuildAtlas(GLuint texture, float scale)
                 } else {
                     Log("overlay: no room in the atlas for the popups' bigger bike logos (%d x %d at %d, %d)", wb, hb, left, top);
                 }
+            }
+        }
+    }
+
+    // FINAL LAP's fill and its outline, side by side under the rest.
+    g_finalLapFill = g_finalLapRing = AtlasImage{};
+    g_finalLapInk = 0;
+    {
+        int top = logoTop;
+        for (const AtlasImage* above : { &g_logo, &g_logoShine, &g_logoRedLit, &g_standingsLogo, &g_standingsLogoTotm, &g_makerLogo[12],
+                                         &g_makerLogoBig[12] })
+            if (above->valid)
+                top = std::max(top, static_cast<int>(std::lround(above->v1 * kAtlasSize)) + 8);
+        const int inkH = static_cast<int>(std::lround(kFinalLapInk * scale));
+        std::vector<uint8_t> fill, ring;
+        int W = 0, H = 0;
+        if (MakeWordMasks("FINAL LAP", inkH, std::max(2, static_cast<int>(std::lround(inkH * 0.075))), fill, ring, W, H)) {
+            const int left = 1, ringLeft = 1 + W + 4;
+            if (ringLeft + W + 1 <= kAtlasSize && top + H + 1 <= kAtlasSize) {
+                for (int yy = 0; yy < H; ++yy)
+                    for (int xx = 0; xx < W; ++xx) {
+                        uint8_t* a = &rgba[(static_cast<size_t>(top + yy) * kAtlasSize + left + xx) * 4];
+                        uint8_t* b = &rgba[(static_cast<size_t>(top + yy) * kAtlasSize + ringLeft + xx) * 4];
+                        a[0] = a[1] = a[2] = b[0] = b[1] = b[2] = 255;
+                        a[3] = fill[static_cast<size_t>(yy) * W + xx];
+                        b[3] = ring[static_cast<size_t>(yy) * W + xx];
+                    }
+                for (AtlasImage* m : { &g_finalLapFill, &g_finalLapRing }) {
+                    const int l = m == &g_finalLapFill ? left : ringLeft;
+                    m->valid = true;
+                    m->w = static_cast<float>(W);
+                    m->h = static_cast<float>(H);
+                    m->u0 = static_cast<float>(l) / kAtlasSize;
+                    m->v0 = static_cast<float>(top) / kAtlasSize;
+                    m->u1 = static_cast<float>(l + W) / kAtlasSize;
+                    m->v1 = static_cast<float>(top + H) / kAtlasSize;
+                }
+                g_finalLapInk = static_cast<float>(inkH);
+            } else {
+                Log("overlay: no room in the atlas for FINAL LAP (%d x %d at %d)", W, H, top);
             }
         }
     }
@@ -6548,8 +6701,8 @@ void StartPopupsPlacing()
     Log("standings popups: turned on - to be placed (dragged, then the pin clicked)");
 }
 
-// (For tests: MXCAM_TEST_STANDINGS=holeshot|fastest[:seconds] - a made-up race on the board, its popup held
-// that far into its show; "board" alone, no popup.)
+// (For tests: MXCAM_TEST_STANDINGS=holeshot|fastest|final[:seconds] - a made-up race on the board, its popup
+// (final: the board's FINAL LAP) held that far into its show; "board" alone, no popup.)
 const std::string& TestStandings()
 {
     static const std::string text = [] {
@@ -6557,6 +6710,100 @@ const std::string& TestStandings()
         return GetEnvironmentVariableA("MXCAM_TEST_STANDINGS", value, sizeof value) > 0 ? std::string(value) : std::string();
     }();
     return text;
+}
+
+// FINAL LAP on the standings: in the board's head for kFinalLapLasts once the leader starts the last lap
+// (Config::standingsPopups) - in place of the broadcast skins' logo, the default's title. A band of the
+// skin's colour wipes across, the words behind it; their fill lands white then turns the skin's colour,
+// flashes off and on 4 times (the white outline round the letters staying), holds; the band wipes across
+// again and the logo comes back behind it.
+double g_finalLapAt = -1e9;
+constexpr double kFinalLapLasts = 4.6;
+
+// The words, their capitals inkPx tall on the line mid: centred on x, or starting there. t: into the show.
+void FinalLapWords(float x, bool centred, float mid, float inkPx, float t, int skin)
+{
+    const bool sx = skin == 1, totm = skin == 2;
+    const int fr = sx ? 70 : totm ? 240 : 255, fg = sx ? 140 : totm ? 30 : 196, fb = sx ? 225 : totm ? 30 : 90;
+    const auto Mix = [](int a, int b, float k) { return static_cast<int>(a + (b - a) * Clamp(k, 0.0f, 1.0f) + 0.5f); };
+    const float land = Clamp((t - 0.35f) / 0.35f, 0.0f, 1.0f);
+    // (Off for the first half of each flash, a quick fade each way.)
+    float fillA = 1.0f;
+    const float phase = (t - 0.95f) / 0.42f;
+    if (phase >= 0.0f && phase < 4.0f) {
+        const float f = phase - std::floor(phase);
+        fillA = f < 0.5f ? Clamp((std::fabs(f - 0.25f) - 0.19f) / 0.06f, 0.0f, 1.0f) : 1.0f;
+    }
+    const int r = Mix(255, fr, land), g = Mix(255, fg, land), b = Mix(255, fb, land);
+    if (g_finalLapFill.valid && g_finalLapRing.valid && g_finalLapInk > 0) {
+        const float k = inkPx / g_finalLapInk, w = std::round(g_finalLapFill.w * k), hh = std::round(g_finalLapFill.h * k);
+        const float pad = (hh - inkPx) * 0.5f;  // (the outline's room round the ink, the same all round)
+        const float x0 = std::round(centred ? x - w * 0.5f : x - pad), y0 = std::round(mid - hh * 0.5f);
+        const auto Word = [&](const AtlasImage& m, float d, uint32_t c) {
+            SlantedQuad(x0 + d, y0 + d, x0 + d + w, y0 + d + hh, m.u0, m.v0, m.u1, m.v1, c, 0.2f, mid + d);
+        };
+        const float d = std::fmax(1.0f, std::round(inkPx * 0.06f));
+        Word(g_finalLapRing, d, Rgba(0, 0, 0, 0.5f));  // (a shadow under it)
+        Word(g_finalLapFill, d, Rgba(0, 0, 0, 0.5f * fillA));
+        Word(g_finalLapFill, 0, Rgba(r, g, b, fillA));
+        Word(g_finalLapRing, 0, White(1.0f));
+    } else {  // (Not made - the board's glyphs, flashing whole.)
+        const float size = inkPx * 1.35f, k = g_fonts[kFontBoard].lineHeight > 0 ? size / g_fonts[kFontBoard].lineHeight : 1.0f;
+        const float w = TextWidth(kFontBoard, "FINAL LAP", 0) * k;
+        TextSlanted(kFontBoard, std::round(centred ? x - w * 0.5f : x), std::round(mid - size * 0.5f), "FINAL LAP",
+                    Rgba(r, g, b, 0.35f + 0.65f * fillA), k, 0.2f);
+    }
+}
+
+// The head's area (ax, ay, aw, ah) t seconds into FINAL LAP: what's normally there (old) and the words (words)
+// either side of the band wiping across - outside the show, old alone.
+template <class Old, class Words>
+void FinalLapSwap(float t, float ax, float ay, float aw, float ah, float u, uint32_t accent, uint32_t accentDark, Old old, Words words)
+{
+    if (!(t >= 0.0f && t < static_cast<float>(kFinalLapLasts))) {
+        old();
+        return;
+    }
+    const auto Smooth = [](float a) { a = Clamp(a, 0.0f, 1.0f); return a * a * (3.0f - 2.0f * a); };
+    constexpr float kSlant = 0.3f;
+    const float lean = kSlant * ah, bandW = std::round(24.0f * u), outFor = 0.55f;
+    const bool going = t >= static_cast<float>(kFinalLapLasts) - outFor;
+    const float p = going ? Smooth((t - (static_cast<float>(kFinalLapLasts) - outFor)) / outFor) : Smooth(t / 0.45f);
+    const float from = ax - bandW - lean, to = ax + aw;  // (the band's bottom left: wholly off to the left, to wholly off to the right)
+    const float bl = from + (to - from) * p;
+    const float seam = bl + (lean + bandW) * 0.5f;      // (inside the band at every height)
+    const float pad = std::round(8.0f * u), L = ax - pad, R = ax + aw + pad;
+    const auto Clipped = [&](auto draw, float x0, float x1, float y0, float h) {
+        if (x1 <= x0)
+            return;
+        const size_t begin = g_batch.size();
+        draw();
+        if (g_batch.size() > begin)
+            g_clips.push_back({ begin, g_batch.size(), x0, y0, x1 - x0, h });
+    };
+    const float cy = ay - pad, ch = ah + 2 * pad;
+    if (!going) {
+        Clipped(words, L, std::fmin(seam, R), cy, ch);
+        if (p < 1.0f)
+            Clipped(old, std::fmax(seam, L), R, cy, ch);
+    } else {
+        Clipped(old, L, std::fmin(seam, R), cy, ch);
+        Clipped(words, std::fmax(seam, L), R, cy, ch);
+    }
+    // The band: a fading trail, the skin's colour, a white front edge; kept inside the area.
+    if (p > 0.0f && p < 1.0f) {
+        Clipped([&] {
+            const float uv = 4.0f / kAtlasSize, top = ay, bottom = ay + ah;
+            const auto Strip = [&](float x0, float x1, uint32_t c0, uint32_t c1) {
+                const Vertex a{ x0, bottom, uv, uv, c0 }, b{ x1, bottom, uv, uv, c1 }, c{ x1 + lean, top, uv, uv, c1 }, d{ x0 + lean, top, uv, uv, c0 };
+                g_batch.insert(g_batch.end(), { a, b, c, a, c, d });
+            };
+            const float trail = std::round(40.0f * u), edge = std::round(5.0f * u);
+            Strip(bl - trail, bl, accent & 0x00FFFFFFu, (accent & 0x00FFFFFFu) | 0x80000000u);
+            Strip(bl, bl + bandW - edge, accentDark, accent);
+            Strip(bl + bandW - edge, bl + bandW, White(0.95f), White(0.95f));
+        }, ax, ax + aw, ay, ah);
+    }
 }
 
 void StandingsFrame(HWND window, double now)
@@ -6594,6 +6841,10 @@ void StandingsFrame(HWND window, double now)
     bool have = standings::Current(board, version) && !board.rows.empty();
     const std::string& testBoard = TestStandings();  // (for tests: a made-up race on the board)
     if (!testBoard.empty()) {
+        if (testBoard.compare(0, 5, "final") == 0) {
+            const size_t colon = testBoard.find(':');
+            g_finalLapAt = now - (colon != std::string::npos ? atof(testBoard.c_str() + colon + 1) : 2.0);
+        }
         static const char* const kNames[] = { "Jordan Wells", "Max Carver", "Tyler Brooks", "Sam Reyes", "Cole Hartman" };
         static const char* const kNumbers[] = { "32", "7", "94", "51", "128" };
         static const int kMakers[] = { standings::kYamaha, standings::kHonda, standings::kKtm, standings::kKawasaki, standings::kGasGas };
@@ -6854,7 +7105,10 @@ void StandingsFrame(HWND window, double now)
             const float k = g_fonts[font].lineHeight > 0 ? size / g_fonts[font].lineHeight : 1.0f;
             return TextWidth(font, str, 0) * k;
         };
-        Shadowed(kFontSection, px + U(6), py + U(2), "Standings", white, U(22), 0.2f);
+        // (FINAL LAP over the title, in its gold.)
+        FinalLapSwap(static_cast<float>(now - g_finalLapAt), px, py, std::round(pw * 0.6f), U(28), u, gold, Rgba(160, 112, 40, 1.0f),
+                     [&] { Shadowed(kFontSection, px + U(6), py + U(2), "Standings", white, U(22), 0.2f); },
+                     [&] { FinalLapWords(px + U(8), false, py + U(14), U(17), static_cast<float>(now - g_finalLapAt), skin); });
         {
             char status[32];
             standings::StatusText(board, status, sizeof status);
@@ -6935,13 +7189,20 @@ void StandingsFrame(HWND window, double now)
         if (creditClock < 0.0 || now < creditClock)
             creditClock = now;
         const double cycle = std::fmod(now - creditClock, 40.0);
-        const float creditIn = static_cast<float>(Clamp((cycle - 30.0) / 0.6, 0.0, 1.0) * Clamp((40.0 - cycle) / 0.6, 0.0, 1.0));
+        // (FINAL LAP takes the logo's place a while: the credit not shown then - the logo comes back.)
+        const float finalT = static_cast<float>(now - g_finalLapAt);
+        const bool finalOn = finalT >= 0.0f && finalT < static_cast<float>(kFinalLapLasts);
+        const float creditIn = finalOn ? 0.0f : static_cast<float>(Clamp((cycle - 30.0) / 0.6, 0.0, 1.0) * Clamp((40.0 - cycle) / 0.6, 0.0, 1.0));
         const float credit = creditIn * creditIn * (3.0f - 2.0f * creditIn);
-        if (brand.valid && credit < 1.0f) {
-            const float lh = U(54), lw = std::round(lh * brand.w / brand.h);
-            const float lx = std::round(px + (pw - lw) * 0.5f), ly = std::round(py + (logoH - lh) * 0.5f);
-            Quad(lx, ly, lx + lw, ly + lh, brand.u0, brand.v0, brand.u1, brand.v1, White(1.0f - credit));
-        }
+        FinalLapSwap(finalT, px, py, pw, logoH, u, rule, sx ? Rgba(26, 64, 120, 1.0f) : Rgba(120, 8, 8, 1.0f),
+                     [&] {
+                         if (brand.valid && credit < 1.0f) {
+                             const float lh = U(54), lw = std::round(lh * brand.w / brand.h);
+                             const float lx = std::round(px + (pw - lw) * 0.5f), ly = std::round(py + (logoH - lh) * 0.5f);
+                             Quad(lx, ly, lx + lw, ly + lh, brand.u0, brand.v0, brand.u1, brand.v1, White(1.0f - credit));
+                         }
+                     },
+                     [&] { FinalLapWords(px + pw * 0.5f, true, py + logoH * 0.5f, U(34), finalT, skin); });
         if (g_logo.valid && credit > 0.0f) {
             // (The logo in its own red, whatever the menu's colours are set to.)
             const float textPx = U(15), gapPx = U(3), lh = U(40);
@@ -7162,6 +7423,20 @@ void StandingsFrame(HWND window, double now)
                 Queue(false, fast, fastLap);
             seenFast = fast;
             seenFastLap = fastLap;
+        }
+        // FINAL LAP (drawn in the board's head, next frame on): as the leader starts the last lap (as the
+        // racing flags' white flag), seen going from more laps to go to one - not joining on the last lap,
+        // nor a recount.
+        static int seenToGo = -1;
+        const bool finished = have && (board.phase == standings::kFinished || board.rows.front().finished);
+        const int toGo = have && !finished && board.clock > 0 ? board.toGo : -1;
+        if (toGo != seenToGo) {
+            if (want && toGo == 1 && seenToGo > 1) {
+                g_finalLapAt = now;
+                Log("standings: FINAL LAP over the board's logo (%.0f s in)", board.clock);
+            }
+            if (toGo >= 0 || !have)
+                seenToGo = toGo;
         }
     }
     if (hover && !g_boardPlace.pinned) {
@@ -7413,7 +7688,7 @@ void PopupsFrame(HWND window, double now)
     if (!g_popups.empty() && g_popups.front().shownAt < 0)
         g_popups.front().shownAt = now;
     const std::string& test = TestStandings();
-    if (!test.empty() && test != "board") {  // (the test's popup, held)
+    if (!test.empty() && test != "board" && test.compare(0, 5, "final") != 0) {  // (the test's popup, held)
         const size_t colon = test.find(':');
         StandingsPopup p;
         p.holeshot = test.compare(0, 8, "holeshot") == 0;

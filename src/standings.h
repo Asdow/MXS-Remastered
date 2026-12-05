@@ -68,8 +68,8 @@ struct Board {
     int              phase = kBeforeStart;
     int              toGo = -1;     // the leader's laps to go, its own included (time up, or a race of laps; -1 not known)
     std::vector<Row> rows;      // the top ten (fewer when fewer have started)
-    // The holeshot: the first rider through the race's first timing gate (its slot; -1 none - not yet, or the
-    // race not seen from its start) and when (seconds since the gate dropped).
+    // The holeshot: the rider leading 15 s after the gate dropped (its slot; -1 none - not yet, or the race
+    // not seen from its start) and when it was taken (seconds since the gate dropped).
     int              holeshot = -1;
     double           holeshotAt = -1;
     // The race's fastest whole lap so far: whose (its slot; -1 none yet), how long (seconds) and when it ended

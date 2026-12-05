@@ -68,6 +68,7 @@ struct Start {
     float  x = 0, z = 0;
     double t = 0, moved = -1;
 };
+constexpr double kHoleshotAfter = 15.0;  // (the holeshot: who leads this long after the gate drops)
 constexpr double kGateDrop = 1776.0 / 128.0;  // (joined mid-race, the gate not seen: where it always is)
 
 constexpr size_t kMaxKept = 600000;  // states kept (~14 MB at most: 20 riders for 50 minutes)
@@ -425,19 +426,37 @@ void MakeBoard(Data& d)
         }
     }
     // The holeshot: of those counted from the start (seen before the gate was long down, not taken up
-    // mid-race), the first through the first lap's first gate.
-    if (f > 0 && d.dropAt >= 0) {
+    // mid-race), the one leading 15 s after the gate dropped - the most checkpoints passed by then, the
+    // first to the last of them on a tie (the first gate alone was right by the start on some tracks:
+    // whoever got there first, not who came out of the first turns in front). Nobody past one by then:
+    // the leader at the first crossing.
+    if (f > 0 && d.dropAt >= 0 && d.clock >= d.dropAt + kHoleshotAfter) {
+        const auto Counted = [&](const Rider& r) { return !r.mid && r.base == 0 && !r.times.empty() && r.firstSeen >= 0 && r.firstSeen < 20.0; };
+        double at = d.dropAt + kHoleshotAfter;
+        double firstCross = 1e18;
+        for (const Rider& r : d.riders)
+            if (Counted(r))
+                firstCross = std::min(firstCross, r.times[0]);
+        if (firstCross > at)
+            at = firstCross;
+        size_t bestN = 0;
+        double bestT = 0;
         for (size_t i = 0; i < d.riders.size(); ++i) {
             const Rider& r = d.riders[i];
-            if (r.mid || r.base != 0 || r.times.empty() || r.firstSeen < 0 || r.firstSeen >= 20.0)
+            if (!Counted(r))
                 continue;
-            if (b.holeshot < 0 || r.times[0] < b.holeshotAt) {
+            const size_t n = static_cast<size_t>(std::upper_bound(r.times.begin(), r.times.end(), at) - r.times.begin());
+            if (n == 0)
+                continue;
+            const double last = r.times[n - 1];
+            if (b.holeshot < 0 || n > bestN || (n == bestN && last < bestT)) {
                 b.holeshot = static_cast<int>(i);
-                b.holeshotAt = r.times[0];
+                bestN = n;
+                bestT = last;
             }
         }
         if (b.holeshot >= 0)
-            b.holeshotAt -= d.dropAt;
+            b.holeshotAt = at - d.dropAt;
     }
     // The race's fastest lap: the quickest of everyone's best (the first to set it, on a tie).
     for (const int slot : order) {

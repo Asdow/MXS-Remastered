@@ -941,12 +941,10 @@ vec3 Snow(vec3 c, vec3 p, vec3 wp, vec3 dwx, vec3 dwy, vec3 n, vec3 nb, float z,
     float deep = u_snowDepth;
     float a = u_snow * u_snowAmount;
     float upright = smoothstep(0.15, 0.55, dot(n, u_up));
-    // The drifts over the ground (a few metres, and ~60 cm on them): with their slope, so a patch's edge can
-    // be kept sharp however slowly they change (see below).
+    // The drifts over the ground (a few metres, and ~60 cm on them).
     vec3 d1 = StretchedNoise(wp, kPatternDrifts, vec2(1.0, 0.0), vec2(0.0, 1.0), 11.0);
     vec3 d2 = StretchedNoise(wp, kPatternDriftsFine, vec2(1.0, 0.0), vec2(0.0, 1.0), 12.0);
     float drifts = d1.x * 0.65 + d2.x * 0.35;
-    float driftSlope = length(d1.yz * 0.65 + d2.yz * 0.35);  // (a game unit)
     // Its texture: the lumps (10 times their pattern's frequency both ways) and the ripples on them (25 times
     // across, 10 along (4, 3)/5), each faded as it comes down to a pixel across.
     // (On a steep face, read along the face itself - SurfaceNoise.)
@@ -988,35 +986,27 @@ vec3 Snow(vec3 c, vec3 p, vec3 wp, vec3 dwx, vec3 dwy, vec3 n, vec3 nb, float z,
     along = dot(along, along) > 1e-4 ? normalize(along) : normalize(cross(n, vec3(0.0, 0.0, 1.0)) + vec3(1e-4));
     vec3 low = normalize(along * 0.82 + n * 0.57);
     float relief = clamp((max(dot(ns, low), 0.0) * 0.8 + 0.3) / 0.756, 0.7, 1.3) * (1.0 + 0.04 * (lumps.x - 0.5) * seenL);
-    vec3 fresh = vec3(0.72, 0.75, 0.81) * (1.0 + 0.1 * grain);
+    vec3 fresh = vec3(0.6, 0.63, 0.69) * (1.0 + 0.1 * grain);  // (less bright: the user)
     fresh *= mix(vec3(0.8, 0.88, 1.08), vec3(1.0), smoothstep(0.6, 1.0, shading * relief));
     vec3 snow = fresh * shading * relief;
     // Where it lies: covered where the drifts are over the amount's edge (75% all the flat ground, steep faces
-    // bare in places; 100% all of it; lower, patches spread all over), fewer on steep faces. Each patch solid
-    // snow to its edge, the edge wiggled ~35 cm by its texture - measured along the ground by the drifts' slope
-    // (by the field alone, slow as it changes, an edge faded out over metres: snow that looked see-through).
-    float field = drifts + ((lumps.x - 0.5) * 0.7 + (ripples.x - 0.5) * 0.3) * driftSlope * 0.35 * u_metre -
-                  0.3 * (1.0 - upright);
+    // bare in places; 100% all of it; lower, patches spread all over), fewer on steep faces. Solid snow in
+    // a patch, faded at its edge (below).
+    float field = drifts - 0.3 * (1.0 - upright);
     // (The edge for a share of the ground bare - the drifts' values aren't spread evenly, mostly near the
     // middle: their spread measured, this fits it - so the amount is how much is covered, evenly: 50% about
     // two thirds of it, 25% a third. From 70% all the flat ground; on to 100%, the steep faces too.)
     float bareShare = 1.0 - min(a / 0.7, 1.0), b5 = bareShare - 0.5;
     float edge = a <= 0.7 ? 0.5 + b5 * 0.42 + b5 * b5 * b5 * 1.1 : mix(0.15, -0.5, (a - 0.7) / 0.3);
-    // How far inside the patch's edge this is (m: by the drifts' slope; - outside it). Solid inside, with a
-    // narrow soft edge; outside, a fringe where it thins out to specks of snow on the dirt, fewer further out
-    // (~60 cm: wider for thin snow).
-    float inside = (field - edge) / (max(driftSlope, 1e-6) * u_metre);
-    float soft = max(mix(0.12, 0.04, deep), px / u_metre);
-    float core = smoothstep(-soft, soft, inside);
-    float t = clamp(1.0 + inside / mix(0.8, 0.4, deep), 0.0, 1.0);
-    float density = t * t;  // (thinning out fast from the edge)
-    // Up close each speck is snow or dirt (the grain pulled apart, so it's specks, not a grey wash), the outer
-    // ones faded a little; further off, too small to see one by one, an even fade by how many there are.
-    float speck = clamp((grainRaw - 0.5) * 3.0 + 0.5, 0.0, 1.0) * 0.7 + mix(0.5, ripples.x, seenR) * 0.3;
-    float specks = mix(density * 0.8, smoothstep(1.0 - density, 1.08 - density, speck) * (0.55 + 0.4 * density), nearGrain);
-    float settled = max(core, specks) * smoothstep(0.0, 0.03, a);
+    // Its edge faded, as the user's picture has it: over a metre or two the snow thins out over the dirt - a
+    // soft fade, broken up a little by its texture (not by its grain: specks everywhere read as salt), the dirt
+    // under it dark and damp. (Wider for thin snow.)
+    float speckle = (clamp((grainRaw - 0.5) * 2.0, -0.5, 0.5) * nearGrain * 0.25 + (mix(0.5, ripples.x, seenR) - 0.5) * 0.45 +
+                     (lumps.x - 0.5) * 0.6) * mix(0.1, 0.06, deep);
+    float soft = mix(0.11, 0.06, deep);
+    float settled = smoothstep(edge - soft, edge + soft, field + speckle) * smoothstep(0.0, 0.03, a);
     // The dirt under it, damp; a rut's floor wet and dark.
-    vec3 wet = c * mix(1.0, 0.68, min(a / 0.75, 1.0)) * mix(1.0, 0.88, deep);
+    vec3 wet = c * mix(1.0, 0.62, min(a / 0.75, 1.0)) * mix(1.0, 0.88, deep);
     vec3 floorDirt = c * mix(0.5, 0.24, deep);
     float m = rut.x, lip = clamp(rut.y - rut.x, 0.0, 1.0);
     float pressed = smoothstep(0.03, 0.18, m);

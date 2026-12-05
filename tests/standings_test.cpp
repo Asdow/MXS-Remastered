@@ -78,11 +78,10 @@ int main()
         Check(b.rows[3].lapsDown == 2 && b.rows[2].lapsDown == 0, "a lapped rider shows the laps down (D: 910 units behind, 2 laps)");
         Check(b.rows[2].you, "yours marked");
     }
-    // The holeshot: A first through the first gate (100 units from the start: 4 s, less the gate's drop seen
-    // a moment in). The fastest lap: A's (400 units at 25 u/s: 16 s), every lap the same - the first one
+    // The holeshot: A, leading 15 s after the gate's drop (seen a moment in). The fastest lap: A's (400 units at 25 u/s: 16 s), every lap the same - the first one
     // counted, lap 2, ending at the finish line 410 + 400 = 810 units round.
     printf("  holeshot slot %d at %.2f s; fastest lap slot %d %.3f s, ended %.2f s\n", b.holeshot, b.holeshotAt, b.fastest, b.fastestLap, b.fastestAt);
-    Check(b.holeshot == 0 && std::fabs(b.holeshotAt - 4.0) < 0.2, "the holeshot: the first through the first gate, when");
+    Check(b.holeshot == 0 && std::fabs(b.holeshotAt - 15.0) < 0.01, "the holeshot: the leader 15 s after the drop, when");
     Check(b.fastest == 0 && std::fabs(b.fastestLap - 16.0) < 0.05 && std::fabs(b.fastestAt - 810.0 / 25.0) < 0.2,
           "the fastest lap: whose, how long, and when it was first set");
     Check(b.rows.size() == 4 && b.rows[0].maker == standings::kHonda && b.rows[1].maker == standings::kSuzuki &&
@@ -273,6 +272,35 @@ int main()
     unsigned placesVersion = 0;
     Check(standings::Places(places, placesVersion) && places.size() == 4 && places[0] == 1 && places[1] == 2 && places[2] == 3 && places[3] == 4,
           "each rider's place, for the gamer tags");
+    // The holeshot with a gate near the start: B (slot 1) launches at 40 u/s for 3 s - through the first
+    // gate first, 2.5 s after the drop - then fades to 15 u/s; A holds 25 u/s and leads by 15 s (375 units
+    // round to B's 300). Not known before 15 s; then A's, not B's.
+    standings::TestReset();
+    standings::NewRace(13, { "96", "94" }, { "Lawrence", "Roczen" }, { "crf450(2025)|x", "rmz450|x" }, 0, 5);
+    standings::SetCourse(1, gates, { 0, 1, 2, 3 }, { 3, 0, 1, 2, 3 });
+    int holeBefore = -2;
+    for (int step = 0; step <= 50 * 40; ++step) {
+        const double t = step / 50.0, run = std::max(0.0, t - drop);
+        batch.clear();
+        float x, z;
+        At(25.0 * run, x, z);
+        batch.push_back(standings::Sample{ 0, x, z, t });
+        At(run < 3.0 ? 40.0 * run : 120.0 + 15.0 * (run - 3.0), x, z);
+        batch.push_back(standings::Sample{ 1, x, z, t });
+        standings::Feed(13, batch);
+        if (step == static_cast<int>((drop + 10.0) * 50)) {
+            standings::Board early;
+            unsigned earlyVersion = 0;
+            standings::Current(early, earlyVersion);
+            holeBefore = early.holeshot;
+        }
+    }
+    standings::Board hole;
+    unsigned holeVersion = 0;
+    standings::Current(hole, holeVersion);
+    printf("  gate near the start: holeshot at 10 s %d, then slot %d at %.2f s\n", holeBefore, hole.holeshot, hole.holeshotAt);
+    Check(holeBefore == -1 && hole.holeshot == 0 && std::fabs(hole.holeshotAt - 15.0) < 0.01,
+          "the holeshot: who leads 15 s in, not who was first through a gate by the start");
     printf("\n%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

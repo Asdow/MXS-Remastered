@@ -1318,10 +1318,17 @@ void UpdateGameMenu()
     if (m.open) {
         // Learning: the draws the HUD hasn't drawn lately, kept for most of a window of frames: a page
         // (unless it's mostly one already known).
+        // (The HUD's own draws, still drawn under it, stay the HUD's while they are: once they'd gone
+        // unseen-closed for kHudRecentFrames, a menu left open ~5 s learnt the HUD as a page, and it then
+        // showed as "open" whenever the HUD was drawn - the standings hidden after a track change.)
         std::unordered_set<unsigned long long> counted;
         for (unsigned long long key : m.frameDraws) {
             const auto hud = m.hudSeen.find(key);
-            if ((hud != m.hudSeen.end() && g_frameNumber - hud->second < kHudRecentFrames) || !counted.insert(key).second)
+            if (hud != m.hudSeen.end() && g_frameNumber - hud->second < kHudRecentFrames) {
+                hud->second = g_frameNumber;
+                continue;
+            }
+            if (!counted.insert(key).second)
                 continue;
             ++m.candidates[key];
         }
